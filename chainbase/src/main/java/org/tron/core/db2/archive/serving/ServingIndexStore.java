@@ -34,13 +34,13 @@ import org.tron.core.db2.stateroot.format.PathStateStoreManifest.Engine;
  * The single long-lived write handle of the V5 serving index (ch04 §3.2, WP-S2).
  *
  * <p>Layout of {@code single-v1/keys}: KeyMeta ({@code 0x03}), KeyEpochPage ({@code 0x04}),
- * StoreCoverage ({@code 0x05}), the exact-v5 progress descriptor ({@code 7f 'S' 'I' 01}), the
- * state record ({@code 7f 'S' 'S' 01}) and the transient flush intent ({@code 7f 'S' 'F' 01}).
- * The page and KeyMeta encodings are unchanged from PR #55, so an existing index opens and
- * keeps appending from its durable progress. A flush fitting one write still commits its index
- * data, the 27 coverage rows and the descriptor in one {@code sync} batch (S-INV-3); a larger
- * flush writes a durable intent and key-atomic data batches first and publishes coverage and
- * progress last. R-IDEM still recovers interrupted solo writes by older versions.
+ * StoreCoverage ({@code 0x05}), PageDirectory ({@code 0x06}), the exact-v5 progress descriptor
+ * ({@code 7f 'S' 'I' 01}), the state record ({@code 7f 'S' 'S' 01}) and the transient flush
+ * intent ({@code 7f 'S' 'F' 01}). This resync variant writes compressed epoch pages with a
+ * directory; it does not reuse the fixed-page V1 index. A flush fitting one write still commits
+ * its index data, the 27 coverage rows and the descriptor in one {@code sync} batch (S-INV-3);
+ * a larger flush writes a durable intent and key-atomic data batches first and publishes
+ * coverage and progress last. R-IDEM still recovers interrupted solo writes by older versions.
  *
  * <p>Only the serving build thread writes. Query leases take native snapshots on this handle
  * through {@link #snapshot()}, never through the static open registry (ch04 §3.11).
