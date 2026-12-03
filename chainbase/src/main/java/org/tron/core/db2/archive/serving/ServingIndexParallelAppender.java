@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.tron.common.math.StrictMathWrapper;
 import org.tron.core.db2.archive.serving.PersistentServingKeyIndexGeneration.ExactKey;
 import org.tron.core.db2.archive.storage.index.ArchiveIndexStorage;
 import org.tron.core.db2.archive.storage.index.ArchiveIndexStorage.Mutation;
@@ -70,14 +71,14 @@ final class ServingIndexParallelAppender implements AutoCloseable {
   private ExecutorService pool;
 
   ServingIndexParallelAppender(int parallelism) {
-    this.parallelism = Math.max(1, parallelism);
+    this.parallelism = StrictMathWrapper.max(1, parallelism);
   }
 
   /** Serial unless the property selects bounded parallel workers; never above available CPUs. */
   static int resolveParallelism() {
     int requested = Integer.getInteger(THREADS_PROPERTY, 1);
     int usable = Runtime.getRuntime().availableProcessors();
-    return Math.max(1, Math.min(requested, usable));
+    return StrictMathWrapper.max(1, StrictMathWrapper.min(requested, usable));
   }
 
   /**
@@ -115,8 +116,9 @@ final class ServingIndexParallelAppender implements AutoCloseable {
       return;
     }
     List<Map.Entry<ExactKey, long[]>> entries = new ArrayList<>(changes.entrySet());
-    int chunkKeys = Math.max(1, Math.min(entries.size() / (parallelism * CHUNKS_PER_WORKER),
-        MAX_CHUNK_KEYS));
+    int chunkKeys = StrictMathWrapper.max(1,
+        StrictMathWrapper.min(entries.size() / (parallelism * CHUNKS_PER_WORKER),
+            MAX_CHUNK_KEYS));
     int chunkCount = (entries.size() + chunkKeys - 1) / chunkKeys;
     if (parallelism == 1 || entries.size() < 2) {
       for (int chunk = 0; chunk < chunkCount; chunk++) {
@@ -139,7 +141,7 @@ final class ServingIndexParallelAppender implements AutoCloseable {
     AtomicInteger nextChunk = new AtomicInteger();
     AtomicReference<Throwable> failure = new AtomicReference<>();
     ExecutorService workers = pool();
-    int workerCount = Math.min(parallelism, chunkCount);
+    int workerCount = StrictMathWrapper.min(parallelism, chunkCount);
     BlockingQueue<Object> completed = new ArrayBlockingQueue<>(workerCount * 2);
     List<Future<?>> futures = new ArrayList<>(workerCount);
     try {
@@ -214,7 +216,7 @@ final class ServingIndexParallelAppender implements AutoCloseable {
       List<Map.Entry<ExactKey, long[]>> entries, int chunkKeys, int chunk,
       AtomicReference<Throwable> failure) throws IOException {
     List<Mutation> mutations = new ArrayList<>();
-    int last = Math.min(entries.size(), (chunk + 1) * chunkKeys);
+    int last = StrictMathWrapper.min(entries.size(), (chunk + 1) * chunkKeys);
     for (int index = chunk * chunkKeys; index < last
         && (failure == null || failure.get() == null); index++) {
       Map.Entry<ExactKey, long[]> entry = entries.get(index);
