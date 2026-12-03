@@ -6,6 +6,9 @@ integration points and package boundaries; implementation comments stay beside t
 | Area | Guide |
 | --- | --- |
 | History storage, serving and queries | [Storage](architecture/storage.md) |
+| Serving index batching and recovery | [Batched build](architecture/serving-index-batched-build.md) |
+| Compressed serving pages and directories | [Compressed pages](architecture/serving-index-compressed-pages.md) |
+| Serving tail write amplification | [Tail write amplification](architecture/serving-index-tail-write-amplification.md) |
 | Selection rationale and prior-art mapping | [Design rationale](architecture/design-rationale.md) |
 | Persistent format stability commitment | [Format stability](architecture/format-stability.md) |
 | Root implementation groups and remaining boundaries | [Root boundaries](integration/root-boundaries.md) |

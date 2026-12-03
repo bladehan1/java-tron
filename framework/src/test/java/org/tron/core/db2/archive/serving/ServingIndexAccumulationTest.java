@@ -192,6 +192,33 @@ public class ServingIndexAccumulationTest {
   }
 
   @Test
+  public void parallelRecoveryMatchesSerialRecoveryRowByRow() throws Exception {
+    Path serialDirectory = temporaryFolder.newFolder().toPath();
+    Path parallelDirectory = temporaryFolder.newFolder().toPath();
+    crashAfterFirstDataBatch(serialDirectory);
+    crashAfterFirstDataBatch(parallelDirectory);
+    try (ServingIndexStore recovered = open(serialDirectory)) {
+      ServingIndexStore.FlushIntent intent = recovered.pendingFlushIntent();
+      assertNotNull(intent);
+      recovered.recoverFlush(accumulate(recovered, flushWindow()), intent, 1);
+    }
+    String previousThreads = setBuildThreads(4);
+    try {
+      // recoverAll verifies already-written keys and appends the rest on different workers.
+      try (ServingIndexStore recovered = open(parallelDirectory)) {
+        ServingIndexStore.FlushIntent intent = recovered.pendingFlushIntent();
+        assertNotNull(intent);
+        recovered.recoverFlush(accumulate(recovered, flushWindow()), intent, 1);
+        assertNull(recovered.pendingFlushIntent());
+        assertEquals(514, recovered.indexedThrough());
+      }
+    } finally {
+      restoreBuildThreads(previousThreads);
+    }
+    reopenAndCompare(serialDirectory, parallelDirectory);
+  }
+
+  @Test
   public void recoveryItselfMayBeInterruptedAndRepeatsIdempotently() throws Exception {
     Path cleanDirectory = temporaryFolder.newFolder().toPath();
     Path crashedDirectory = temporaryFolder.newFolder().toPath();
@@ -495,10 +522,9 @@ public class ServingIndexAccumulationTest {
   }
 
   @Test
-  public void legacyIndexReopensAndContinuesThroughStreamedParallelFlush() throws Exception {
-    // A PR #55 index: one atomic commit per window, fixed 512-entry pages. Key 0/1 end with two
-    // full pages plus a 3-entry tail page; key 200 with exactly two full pages; keys 300-302
-    // INLINE with 1/2/3 epochs; keys 2-7 with a full page plus a 2-entry tail page.
+  public void compressedIndexReopensAndContinuesThroughStreamedParallelFlush() throws Exception {
+    // A compressed-page index built by one atomic commit per window: paged keys with full and
+    // partial pages, an exactly full page, INLINE keys with 1/2/3 epochs, and cross-page keys.
     List<List<BlockReverseDiff>> legacyWindows = new ArrayList<>();
     legacyWindows.add(blocks(1, 511, 8));
     legacyWindows.add(blocks(512, 3, 8));
@@ -715,6 +741,16 @@ public class ServingIndexAccumulationTest {
     }
   }
 
+  /** Commits the prefix and crashes a streamed flush after its first data batch. */
+  private static void crashAfterFirstDataBatch(Path directory) throws IOException {
+    try (ServingIndexStore crashed = open(directory)) {
+      crashed.commit(plan(crashed, blocks(1, 511, 8)), false);
+      crashed.setFlushFaultHook(InjectionPoint.AFTER_FIRST_DATA.hook());
+      assertThrows(IOException.class,
+          () -> crashed.commit(accumulate(crashed, flushWindow()), false, 1));
+    }
+  }
+
   /** The flush window: eight hot keys plus one late fresh INLINE key on the first block. */
   private static List<BlockReverseDiff> flushWindow() {
     List<BlockReverseDiff> flush = new ArrayList<>(blocks(512, 3, 8));
@@ -852,8 +888,8 @@ public class ServingIndexAccumulationTest {
         ServingIndexStore right = open(actual);
         ArchiveIndexStorage.Reader leftSnapshot = left.snapshot();
         ArchiveIndexStorage.Reader rightSnapshot = right.snapshot()) {
-      // Data rows (meta, pages) are batch-independent; coverage and descriptor legitimately
-      // embed the per-commit generation identity, so digests are compared directly instead.
+      // Data rows (meta, pages, directories) are batch-independent; coverage and descriptor
+      // legitimately embed the per-commit generation identity, so digests are compared directly.
       assertEquals(dataDump(leftSnapshot), dataDump(rightSnapshot));
       assertArrayEquals(ServingIndexStore.readDescriptor(leftSnapshot).sourceDigest(),
           ServingIndexStore.readDescriptor(rightSnapshot).sourceDigest());
@@ -873,7 +909,7 @@ public class ServingIndexAccumulationTest {
       KeyValue row;
       while ((row = cursor.next()) != null) {
         String hex = Hex.toHexString(row.getKey());
-        if (hex.startsWith("03") || hex.startsWith("04")) {
+        if (hex.startsWith("03") || hex.startsWith("04") || hex.startsWith("06")) {
           rows.add(hex + "=" + Hex.toHexString(row.getValue()));
         }
       }

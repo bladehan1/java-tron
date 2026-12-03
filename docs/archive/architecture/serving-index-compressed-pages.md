@@ -90,11 +90,11 @@ KeyMeta 与描述符（Geth 同样信任 desc），旧页内容校验由 CRC、�
 目录更新：解码旧目录→重开尾页描述符被新描述符替换→按需追加新页描述符→
 整条重编码写回（定长描述符复制，无变长重算）。
 
-每个 key 的页、目录、KeyMeta 属于同一个 mutation group，普通 batch 原子提交，
-SOLO 分块不拆开该组；目录新增的 mutations/字节参与现有预算计算。
-一个不可拆 key 组仍遵循现有预算例外，不通过拆组破坏一致性。
-coverage 和进度仍最后发布；R-IDEM 仍由 KeyMeta.last 判断，目录模式的重放还校验目录。
-原生 snapshot 固定目录、页及读取上界，`I+1` 残留仍不可见。
+每个 key 的页、目录、KeyMeta 属于同一个 mutation group，目录新增的 mutations/字节
+参与现有预算计算。小 flush 原子提交；大 flush 先写 intent，再写 key 原子数据批，
+coverage 和进度最后发布。R-IDEM 仍由 KeyMeta.last 判断，目录模式的恢复还校验目录
+与重放后缀，缺失或损坏目录不会被静默忽略。原生 snapshot 固定目录、页及读取上界，
+`I+1` 残留仍不可见。
 
 按与 Blade 确认的实施口径，保留 `VERSION=4`、`EXACT_VERSION=5`，不新增 descriptor
 版本，不增加多版本分类函数，也不增加打开时升级 descriptor 的维护写入。

@@ -4,6 +4,11 @@ Status: **V1 of the Geth-aligned build pipeline** (as of 2026-11-24). This chang
 affects how the exact key index is *built*. It does not change any persistent encoding, so an
 index written by PR #55 opens and keeps appending from its durable progress `I`.
 
+The resync variant (**V2**) keeps this build pipeline and its shutdown/recovery behavior but
+replaces the fixed pages with compressed pages and a page directory; see
+[Serving Index compressed pages](serving-index-compressed-pages.md). V2 is rebuilt from History
+and must not open or append to a V1 fixed-page index.
+
 ## What stays byte-identical
 
 | Record | Key prefix | Encoding |
