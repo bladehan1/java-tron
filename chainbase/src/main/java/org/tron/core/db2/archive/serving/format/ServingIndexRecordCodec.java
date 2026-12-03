@@ -28,7 +28,7 @@ public final class ServingIndexRecordCodec {
   public static final int INLINE_EPOCH_LIMIT = 4;
   /**
    * Geth-aligned rolling budget for a page's encoded height bytes. The page header, restart
-   * offset table and CRC live outside it, so a finished page value is larger than this.
+   * offset table and CRC live outside it; this is not a page value size limit.
    */
   public static final int PAGE_DATA_BUDGET = 4096;
   /**
@@ -43,6 +43,27 @@ public final class ServingIndexRecordCodec {
   public static final int RESTART_INTERVAL = 256;
   private static final byte COMPRESSED_PAGE = 1;
   private static final byte DIRECTORY_VERSION = 1;
+  private static final int PAGE_HEADER_BYTES = 1 + Integer.BYTES + Short.BYTES;
+  private static final int DIRECTORY_HEADER_BYTES = 1 + Integer.BYTES;
+  private static final int PAGE_DESCRIPTOR_BYTES = Long.BYTES + Short.BYTES + Integer.BYTES;
+
+  private static long directoryValueBytes(long pageCount) {
+    return DIRECTORY_HEADER_BYTES + pageCount * PAGE_DESCRIPTOR_BYTES + Integer.BYTES;
+  }
+
+  private static int pageValueBytes(int dataBytes, int segments) {
+    return PAGE_HEADER_BYTES + dataBytes + segments * Short.BYTES + Integer.BYTES;
+  }
+
+  public static boolean isPageFull(int dataBytes) {
+    // Match Geth's no-extension rollover estimate. Long.BYTES is an 8-byte allowance,
+    // not the Uvarint maximum: a nonnegative long can encode to 9 bytes.
+    return dataBytes + Long.BYTES > PAGE_DATA_BUDGET;
+  }
+
+  private static boolean isRestart(int entries, int restartInterval) {
+    return entries % restartInterval == 0;
+  }
 
   public static byte[] encodeKeyMeta(KeyMetadataView meta) {
     try {
@@ -144,22 +165,17 @@ public final class ServingIndexRecordCodec {
 
   /** Page header entry count without decoding, the counterpart of Geth's desc.entries. */
   public static int pageEpochCount(byte[] encoded) {
-    return parsePageLayout(encoded).count;
+    return new PageView(encoded).count();
   }
 
   /** First height: the restart-zero anchor, decodable in place at data offset zero. */
   public static long firstEpochOf(byte[] encoded) {
-    PageLayout page = parsePageLayout(encoded);
-    return readUvarint(ByteBuffer.wrap(page.payload, page.dataOffset,
-        page.payload.length - page.dataOffset));
+    return new PageView(encoded).firstEpoch();
   }
 
   /** Last height: decodes only the final restart segment, the counterpart of sectionLast. */
   public static long lastEpochOf(byte[] encoded) {
-    PageLayout page = parsePageLayout(encoded);
-    int[] offsets = restartOffsets(page);
-    long[] values = decodeSegment(page, offsets, page.segmentCount - 1);
-    return values[values.length - 1];
+    return new PageView(encoded).lastEpoch();
   }
 
   /**
@@ -168,30 +184,70 @@ public final class ServingIndexRecordCodec {
    * {@code target}, or empty when the whole page ends at or below it.
    */
   public static OptionalLong firstEpochGreaterThan(byte[] encoded, long target) {
-    PageLayout page = parsePageLayout(encoded);
-    int[] offsets = restartOffsets(page);
-    int low = 0;
-    int high = page.segmentCount;
-    while (low < high) {
-      int middle = (low + high) >>> 1;
-      if (anchorEpoch(page, offsets, middle) <= target) {
-        low = middle + 1;
-      } else {
-        high = middle;
+    return new PageView(encoded).firstEpochGreaterThan(target);
+  }
+
+  /**
+   * One CRC-validated parse of an encoded page, shared by every read of that page within a
+   * single query: checksum, header and restart offsets are computed once, then the entry
+   * count, boundary heights and successor search reuse them. No cross-query caching.
+   */
+  public static final class PageView {
+    private final PageLayout page;
+    private final int[] offsets;
+
+    /** Parses and CRC-checks the encoded page, including its restart offset table. */
+    public PageView(byte[] encoded) {
+      page = parsePageLayout(encoded);
+      offsets = restartOffsets(page);
+    }
+
+    /** Page header entry count, the counterpart of Geth's desc.entries. */
+    public int count() {
+      return page.count;
+    }
+
+    /** First height: the restart-zero anchor, decodable in place at data offset zero. */
+    public long firstEpoch() {
+      return readUvarint(ByteBuffer.wrap(page.payload, page.dataOffset,
+          page.payload.length - page.dataOffset));
+    }
+
+    /** Last height: decodes only the final restart segment, the counterpart of sectionLast. */
+    public long lastEpoch() {
+      long[] values = decodeSegment(page, offsets, page.segmentCount - 1);
+      return values[values.length - 1];
+    }
+
+    /**
+     * Geth seekGT alignment: binary-searches the restart anchors by decoding only each anchor's
+     * absolute height, then scans a single segment. Returns the first height greater than
+     * {@code target}, or empty when the whole page ends at or below it.
+     */
+    public OptionalLong firstEpochGreaterThan(long target) {
+      int low = 0;
+      int high = page.segmentCount;
+      while (low < high) {
+        int middle = (low + high) >>> 1;
+        if (anchorEpoch(page, offsets, middle) <= target) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
       }
-    }
-    int candidate = low == page.segmentCount
-        ? page.segmentCount - 1 : StrictMathWrapper.max(low - 1, 0);
-    long[] values = decodeSegment(page, offsets, candidate);
-    for (long value : values) {
-      if (value > target) {
-        return OptionalLong.of(value);
+      int candidate = low == page.segmentCount
+          ? page.segmentCount - 1 : StrictMathWrapper.max(low - 1, 0);
+      long[] values = decodeSegment(page, offsets, candidate);
+      for (long value : values) {
+        if (value > target) {
+          return OptionalLong.of(value);
+        }
       }
+      if (candidate + 1 < page.segmentCount) {
+        return OptionalLong.of(anchorEpoch(page, offsets, candidate + 1));
+      }
+      return OptionalLong.empty();
     }
-    if (candidate + 1 < page.segmentCount) {
-      return OptionalLong.of(anchorEpoch(page, offsets, candidate + 1));
-    }
-    return OptionalLong.empty();
   }
 
   /**
@@ -203,7 +259,10 @@ public final class ServingIndexRecordCodec {
    */
   public static final class PageWriter {
     private final int restartInterval;
-    private final ByteArrayOutputStream heightBytes = new ByteArrayOutputStream();
+    // A growable raw buffer instead of ByteArrayOutputStream lets finish() copy the height
+    // bytes exactly once into the final page array, with no intermediate copies.
+    private byte[] heightBytes = new byte[64];
+    private int heightLength;
     private final List<Integer> segmentOffsets = new ArrayList<>();
     private int count;
     private long lastEpoch;
@@ -221,22 +280,21 @@ public final class ServingIndexRecordCodec {
 
     /** Reopens a tail page without decoding its heights; descriptor fields are trusted. */
     public PageWriter(byte[] encoded, PageDescriptor descriptor) {
-      PageLayout page = parsePageLayout(encoded);
-      if (page.count != descriptor.entries()) {
-        throw new ArchivePersistenceException("Serving tail page differs from metadata");
-      }
+      PageLayout page = parseTailLayout(encoded, descriptor);
       restartInterval = page.restartInterval;
       int[] offsets = restartOffsets(page);
       for (int segment = 0; segment < page.segmentCount; segment++) {
         segmentOffsets.add(offsets[segment]);
       }
-      heightBytes.write(page.payload, page.dataOffset, page.dataLength);
+      heightBytes = new byte[page.dataLength];
+      System.arraycopy(page.payload, page.dataOffset, heightBytes, 0, page.dataLength);
+      heightLength = page.dataLength;
       count = descriptor.entries();
       lastEpoch = descriptor.maxEpoch();
     }
 
     public boolean isFull() {
-      return heightBytes.size() + Long.BYTES > PAGE_DATA_BUDGET;
+      return isPageFull(heightLength);
     }
 
     public void append(long epoch) {
@@ -246,11 +304,11 @@ public final class ServingIndexRecordCodec {
       if (isFull()) {
         throw new ArchivePersistenceException("Serving page byte budget is exhausted");
       }
-      if (count % restartInterval == 0) {
-        segmentOffsets.add(heightBytes.size());
-        writeUvarint(heightBytes, epoch);
+      if (isRestart(count, restartInterval)) {
+        segmentOffsets.add(heightLength);
+        putUvarint(epoch);
       } else {
-        writeUvarint(heightBytes, epoch - lastEpoch);
+        putUvarint(epoch - lastEpoch);
       }
       lastEpoch = epoch;
       count++;
@@ -264,16 +322,42 @@ public final class ServingIndexRecordCodec {
       if (count == 0) {
         throw new ArchivePersistenceException("Empty serving page");
       }
-      byte[] encodedHeights = heightBytes.toByteArray();
-      ByteBuffer payload = ByteBuffer.allocate(
-          7 + encodedHeights.length + segmentOffsets.size() * Short.BYTES);
-      payload.put(COMPRESSED_PAGE).putInt(count).putShort((short) restartInterval)
-          .put(encodedHeights);
+      // One final allocation: header, height bytes, restart offsets, then an in-place CRC32C.
+      byte[] encoded = new byte[pageValueBytes(heightLength, segmentOffsets.size())];
+      ByteBuffer page = ByteBuffer.wrap(encoded);
+      page.put(COMPRESSED_PAGE).putInt(count).putShort((short) restartInterval);
+      System.arraycopy(heightBytes, 0, encoded, page.position(), heightLength);
+      page.position(page.position() + heightLength);
       for (int offset : segmentOffsets) {
-        payload.putShort((short) offset);
+        page.putShort((short) offset);
       }
-      return withChecksum(payload.array());
+      page.putInt(Hashing.crc32c().hashBytes(encoded, 0, page.position()).asInt());
+      return encoded;
     }
+
+    private void putUvarint(long value) {
+      ensureHeightBytes(9);
+      while ((value & ~0x7fL) != 0) {
+        heightBytes[heightLength++] = (byte) ((value & 0x7f) | 0x80);
+        value >>>= 7;
+      }
+      heightBytes[heightLength++] = (byte) value;
+    }
+
+    private void ensureHeightBytes(int extra) {
+      if (heightLength + extra > heightBytes.length) {
+        heightBytes = Arrays.copyOf(heightBytes,
+            StrictMathWrapper.max(heightBytes.length * 2, heightLength + extra));
+      }
+    }
+  }
+
+  private static PageLayout parseTailLayout(byte[] encoded, PageDescriptor descriptor) {
+    PageLayout page = parsePageLayout(encoded);
+    if (page.count != descriptor.entries()) {
+      throw new ArchivePersistenceException("Serving tail page differs from metadata");
+    }
+    return page;
   }
 
   /** Structural page view shared by full decode, append, seek and partial reads. */
@@ -300,7 +384,7 @@ public final class ServingIndexRecordCodec {
 
   private static PageLayout parsePageLayout(byte[] encoded) {
     byte[] payload = checkedPayload(encoded, "exact serving epoch page");
-    if (payload.length < 7 + Short.BYTES || payload[0] != COMPRESSED_PAGE) {
+    if (payload.length < PAGE_HEADER_BYTES + Short.BYTES || payload[0] != COMPRESSED_PAGE) {
       throw new ArchivePersistenceException("Invalid or truncated compressed serving page");
     }
     int count = ByteBuffer.wrap(payload, 1, Integer.BYTES).getInt();
@@ -311,11 +395,12 @@ public final class ServingIndexRecordCodec {
     }
     int segmentCount = (count - 1) / restartInterval + 1;
     int offsetsOffset = payload.length - segmentCount * Short.BYTES;
-    if (offsetsOffset < 7 + count || offsetsOffset - 7 > MAX_PAGE_ENTRIES) {
+    if (offsetsOffset < PAGE_HEADER_BYTES + count
+        || offsetsOffset - PAGE_HEADER_BYTES > MAX_PAGE_ENTRIES) {
       throw new ArchivePersistenceException("Invalid compressed serving page header");
     }
     return new PageLayout(payload, count, restartInterval, segmentCount,
-        7, offsetsOffset - 7, offsetsOffset);
+        PAGE_HEADER_BYTES, offsetsOffset - PAGE_HEADER_BYTES, offsetsOffset);
   }
 
   private static int[] restartOffsets(PageLayout page) {
@@ -388,10 +473,11 @@ public final class ServingIndexRecordCodec {
    * first page, because byte-budgeted page dimensions cannot be derived from KeyMeta.
    */
   public static byte[] encodePageDirectory(List<PageDescriptor> pages) {
-    if (pages.isEmpty() || pages.size() > (Integer.MAX_VALUE - 9) / 14) {
+    long valueBytes = directoryValueBytes(pages.size());
+    if (pages.isEmpty() || valueBytes > Integer.MAX_VALUE) {
       throw new ArchivePersistenceException("Invalid serving page directory dimensions");
     }
-    ByteBuffer payload = ByteBuffer.allocate(5 + pages.size() * 14);
+    ByteBuffer payload = ByteBuffer.allocate((int) valueBytes - Integer.BYTES);
     payload.put(DIRECTORY_VERSION).putInt(pages.size());
     long previous = -1;
     for (int index = 0; index < pages.size(); index++) {
@@ -407,14 +493,13 @@ public final class ServingIndexRecordCodec {
   public static List<PageDescriptor> decodePageDirectory(byte[] encoded,
       long expectedEntries, long lastEpoch) {
     byte[] payload = checkedPayload(encoded, "serving page directory");
-    if (payload.length < 19 || payload[0] != DIRECTORY_VERSION) {
+    if (encoded.length < directoryValueBytes(1) || payload[0] != DIRECTORY_VERSION) {
       throw new ArchivePersistenceException("Invalid serving page directory dimensions");
     }
     ByteBuffer input = ByteBuffer.wrap(payload);
     input.get();
     int pageCount = input.getInt();
-    if (pageCount <= 0 || pageCount > (Integer.MAX_VALUE - 9) / 14
-        || input.remaining() != (long) pageCount * 14) {
+    if (pageCount <= 0 || encoded.length != directoryValueBytes(pageCount)) {
       throw new ArchivePersistenceException("Invalid serving page directory dimensions");
     }
     List<PageDescriptor> pages = new ArrayList<>(pageCount);

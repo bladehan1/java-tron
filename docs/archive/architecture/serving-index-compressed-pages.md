@@ -40,6 +40,9 @@ descriptor、coverage、原有 KeyMeta 和 key 的 golden 字节保持不变。
 查询按 Geth `seekGT` 对齐：以段首绝对高度为锚点二分（每步就地解码一个 varint），
 只顺序扫描目标段，不再整页解码为 `long[]`；首/末高度与页条数有独立的局部读取
 接口用于一致性校验。不声称减少物理磁盘 IO；KV get 数量与物理 IO 不等价。
+实现保留差分版的完整性能路径：`PageView` 复用一次 CRC、页头和 restart 解析；
+`PageWriter` 使用可增长原始 `byte[]` 避免中间复制；构建追加使用原生 `long[]`，
+复用已读目录和尾页，而不是退回装箱列表或重复解析。
 
 ## 跨页目录
 
