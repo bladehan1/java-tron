@@ -22,7 +22,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.stream.Stream;
-import org.tron.common.math.StrictMathWrapper;
 import org.tron.core.db2.archive.ArchivePersistenceException;
 import org.tron.core.db2.archive.ArchiveStoreScope;
 import org.tron.core.db2.archive.BlockSnapshotMeta;
@@ -57,9 +56,8 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
   /** Single-DB progress descriptor key (exact v5), ch04 §3.2.1. */
   static final byte[] PROGRESS_KEY = new byte[]{0x7f, 'S', 'I', 1};
   private static final int INLINE_EPOCH_LIMIT = ServingIndexRecordCodec.INLINE_EPOCH_LIMIT;
-  private static final int EPOCHS_PER_PAGE = ServingIndexRecordCodec.EPOCHS_PER_PAGE;
   private static final byte INLINE = ServingIndexRecordCodec.INLINE;
-  private static final byte PAGED = ServingIndexRecordCodec.PAGED;
+  private static final byte PAGED_DIRECTORY = ServingIndexRecordCodec.PAGED_DIRECTORY;
   private static final byte[] PRESENT = new byte[]{1};
   private static final String MANIFEST = "generation.meta";
   private static final String MANIFEST_TEMP = "generation.meta.tmp";
@@ -557,6 +555,12 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
         byte[] key = entry.getKey();
         byte[] value = entry.getValue();
         KeyMeta meta = decodeKeyMeta(value);
+        if (meta.mode == PAGED_DIRECTORY) {
+          byte[] directoryKey = Arrays.copyOf(key, key.length);
+          directoryKey[0] = ServingIndexKeyCodec.KEY_PAGE_DIRECTORY_PREFIX;
+          ServingIndexRecordCodec.decodePageDirectory(database.get(directoryKey),
+              meta.count, meta.lastEpoch);
+        }
         keyMetadata++;
         changeEntries += meta.count;
         logicalBytes += key.length + value.length;
@@ -582,6 +586,24 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
     if (pagedEntries != expectedPagedEntries) {
       throw new ArchivePersistenceException(
           "Serving statistics found inconsistent paged entry totals: " + dbName);
+    }
+    byte[] directoryPrefix = exactPartitionPrefix(
+        ServingIndexKeyCodec.KEY_PAGE_DIRECTORY_PREFIX, dbName);
+    try (ArchiveIndexStorage.Cursor iterator = database.cursor()) {
+      iterator.seek(directoryPrefix);
+      ArchiveIndexStorage.KeyValue entry;
+      while ((entry = iterator.next()) != null && startsWith(entry.getKey(), directoryPrefix)) {
+        byte[] key = entry.getKey();
+        byte[] metaKey = Arrays.copyOf(key, key.length);
+        metaKey[0] = KEY_META_PREFIX;
+        KeyMeta meta = decodeKeyMeta(database.get(metaKey));
+        if (meta.mode != PAGED_DIRECTORY) {
+          throw new ArchivePersistenceException("Orphan serving page directory");
+        }
+        byte[] value = entry.getValue();
+        ServingIndexRecordCodec.decodePageDirectory(value, meta.count, meta.lastEpoch);
+        logicalBytes += key.length + value.length;
+      }
     }
     byte[] coverageKey = storeCoverageKey(dbName);
     byte[] coverageValue = database.get(coverageKey);
@@ -651,22 +673,42 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
     if (meta.mode == INLINE) {
       return firstChange(meta.inlineEpochs, targetBlock, upperBound);
     }
-    int pageCount = pageCount(meta.count);
-    int low = 0;
-    int high = pageCount;
-    while (low < high) {
-      int middle = (low + high) >>> 1;
-      long[] page = readPage(dbName, rawKey, middle);
-      if (page[page.length - 1] <= targetBlock) {
-        low = middle + 1;
-      } else {
-        high = middle;
+    if (meta.mode == PAGED_DIRECTORY) {
+      List<ServingIndexRecordCodec.PageDescriptor> pages =
+          ServingIndexRecordCodec.decodePageDirectory(
+              database.get(ServingIndexKeyCodec.keyPageDirectoryKey(dbName, rawKey)),
+              meta.count, meta.lastEpoch);
+      int low = 0;
+      int high = pages.size();
+      while (low < high) {
+        int middle = (low + high) >>> 1;
+        if (pages.get(middle).maxEpoch() <= targetBlock) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
       }
+      if (low == pages.size()) {
+        throw new ArchivePersistenceException("Serving directory has no successor page");
+      }
+      ServingIndexRecordCodec.PageDescriptor page = pages.get(low);
+      ServingIndexRecordCodec.PageView view =
+          new ServingIndexRecordCodec.PageView(readPageBytes(dbName, rawKey, page.pageId()));
+      if (view.count() != page.entries()
+          || view.lastEpoch() != page.maxEpoch()
+          || (low == 0
+              ? view.firstEpoch() != meta.firstEpoch
+              : view.firstEpoch() <= pages.get(low - 1).maxEpoch())) {
+        throw new ArchivePersistenceException("Serving directory differs from its page");
+      }
+      return bounded(view.firstEpochGreaterThan(targetBlock), upperBound);
     }
-    if (low == pageCount) {
-      return OptionalLong.empty();
-    }
-    return firstChange(readPage(dbName, rawKey, low), targetBlock, upperBound);
+    throw new ArchivePersistenceException("Unknown serving key metadata mode");
+  }
+
+  private static OptionalLong bounded(OptionalLong first, long upperBound) {
+    return first.isPresent() && first.getAsLong() <= upperBound
+        ? first : OptionalLong.empty();
   }
 
   V5HistoryTail archiveTailV5(CommonCheckpointTarget target) throws IOException {
@@ -680,12 +722,12 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
     return tail;
   }
 
-  private long[] readPage(String dbName, byte[] rawKey, int pageIndex) throws IOException {
+  private byte[] readPageBytes(String dbName, byte[] rawKey, int pageIndex) throws IOException {
     byte[] encoded = database.get(keyPageKey(dbName, rawKey, pageIndex));
     if (encoded == null) {
       throw new ArchivePersistenceException("Exact serving epoch page is missing");
     }
-    return decodeEpochPage(encoded);
+    return encoded;
   }
 
   private static long applyExactPlan(ArchiveIndexStorage.Writer target,
@@ -706,7 +748,7 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
     for (Map.Entry<String, List<ServingIndexIncrementalPlan.KeyChange>> database
         : plan.getChangesByDatabase().entrySet()) {
       for (ServingIndexIncrementalPlan.KeyChange change : database.getValue()) {
-        ExactKey key = new ExactKey(database.getKey(), change.getRawKey());
+        ExactKey key = ExactKey.owned(database.getKey(), change.getRawKey());
         changes.computeIfAbsent(key, ignored -> new ArrayList<>()).add(change.getEpoch());
       }
     }
@@ -1124,14 +1166,13 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
   static void appendExactChanges(ArchiveIndexStorage.Writer target,
       List<ArchiveIndexStorage.Mutation> batch, ExactKey key,
       List<Long> suppliedEpochs, long durableI) throws IOException {
-    prepareExactChanges(target, key, suppliedEpochs, durableI).appendTo(target, batch);
+    appendExactChanges(target, batch, key, toArray(suppliedEpochs), durableI);
   }
 
-  /** Reads each aggregated key once, then encodes its append (including old solo replay). */
-  static PreparedExactChanges prepareExactChanges(ArchiveIndexStorage.Writer target,
-      ExactKey key, List<Long> suppliedEpochs, long durableI)
-      throws IOException {
-    List<Long> appended = suppliedEpochs;
+  static void appendExactChanges(ArchiveIndexStorage.Writer target,
+      List<ArchiveIndexStorage.Mutation> batch, ExactKey key,
+      long[] suppliedEpochs, long durableI) throws IOException {
+    int offset = 0;
     byte[] metaKey = keyMetaKey(key.dbName, key.rawKey);
     byte[] existing;
     long started = System.nanoTime();
@@ -1141,97 +1182,234 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
       ServingIndexTiming.record(ServingIndexTiming.Stage.META_GET, started);
     }
     KeyMeta meta = existing == null ? null : decodeKeyMeta(existing);
+    List<ServingIndexRecordCodec.PageDescriptor> pages = null;
     if (meta != null && meta.lastEpoch > durableI) {
-      if (durableI == Long.MAX_VALUE || meta.lastEpoch != durableI + 1 || appended.isEmpty()
-          || appended.get(0) != durableI + 1) {
+      if (durableI == Long.MAX_VALUE || meta.lastEpoch != durableI + 1
+          || suppliedEpochs.length == 0 || suppliedEpochs[0] != durableI + 1) {
         throw new ArchivePersistenceException(
             "Serving R-IDEM violated: KeyMeta last epoch is ahead of durable progress");
       }
-      appended = appended.subList(1, appended.size());
+      if (meta.mode == PAGED_DIRECTORY) {
+        pages = readDirectory(target, key, meta);
+      }
+      offset = 1;
     }
-    if (!appended.isEmpty()) {
-      requireStrictEpochs(appended, meta == null ? Long.MIN_VALUE : meta.lastEpoch);
+    if (offset >= suppliedEpochs.length) {
+      return;
     }
-    return new PreparedExactChanges(key, metaKey, meta, appended);
+    requireStrictEpochs(suppliedEpochs, offset,
+        meta == null ? Long.MIN_VALUE : meta.lastEpoch);
+    int appended = suppliedEpochs.length - offset;
+    long count = (meta == null ? 0 : meta.count) + appended;
+    byte[] encodedTail = null;
+    if (meta != null && meta.mode != INLINE) {
+      if (pages == null) {
+        pages = readDirectory(target, key, meta);
+      }
+      int tailId = pages.get(pages.size() - 1).pageId();
+      started = System.nanoTime();
+      try {
+        encodedTail = target.get(keyPageKey(key.dbName, key.rawKey, tailId));
+      } finally {
+        ServingIndexTiming.record(ServingIndexTiming.Stage.TAIL_GET, started);
+      }
+    } else {
+      if (meta != null) {
+        long[] combined = new long[meta.inlineEpochs.length + appended];
+        System.arraycopy(meta.inlineEpochs, 0, combined, 0, meta.inlineEpochs.length);
+        System.arraycopy(suppliedEpochs, offset, combined, meta.inlineEpochs.length, appended);
+        suppliedEpochs = combined;
+        offset = 0;
+      }
+      if (count <= INLINE_EPOCH_LIMIT) {
+        batch.add(ArchiveIndexStorage.put(metaKey, encodeKeyMeta(KeyMeta.inline(
+            Arrays.copyOfRange(suppliedEpochs, offset, suppliedEpochs.length)))));
+        return;
+      }
+      pages = new ArrayList<>();
+    }
+    writePagedChanges(batch, key, suppliedEpochs, offset, encodedTail, pages);
+    batch.add(ArchiveIndexStorage.put(metaKey, encodeKeyMeta(KeyMeta.paged(count,
+        meta == null ? suppliedEpochs[offset] : meta.firstEpoch,
+        suppliedEpochs[suppliedEpochs.length - 1]))));
   }
 
-  static final class PreparedExactChanges {
-    private final ExactKey key;
-    private final byte[] metaKey;
-    private final KeyMeta meta;
-    private final List<Long> appended;
-
-    private PreparedExactChanges(ExactKey key, byte[] metaKey, KeyMeta meta,
-        List<Long> appended) {
-      this.key = key;
-      this.metaKey = metaKey;
-      this.meta = meta;
-      this.appended = appended;
+  /**
+   * Crash recovery for one key of an interrupted multi-batch flush, which wrote whole
+   * key-atomic data batches before the final progress publish: the durable state either still
+   * sits at or below {@code baseI} (append the replayed epochs normally) or already carries
+   * exactly the replayed epochs of {@code (baseI, target]} (verify the suffix and skip).
+   * Anything ahead of {@code target} or differing from the replay is corruption.
+   */
+  static List<ArchiveIndexStorage.Mutation> recoverExactChanges(
+      ArchiveIndexStorage.Writer target, ExactKey key, long[] epochs, long baseI,
+      long targetThrough) throws IOException {
+    byte[] existing;
+    long started = System.nanoTime();
+    try {
+      existing = target.get(keyMetaKey(key.dbName, key.rawKey));
+    } finally {
+      ServingIndexTiming.record(ServingIndexTiming.Stage.META_GET, started);
     }
+    KeyMeta meta = existing == null ? null : decodeKeyMeta(existing);
+    // lastEpoch == baseI + 1 is either this flush's already-written single-epoch group
+    // (R-IDEM drops it and nothing remains to append) or the legacy solo residue of an
+    // earlier version that R-IDEM also absorbs; both must recover, never report corruption.
+    if (meta == null || meta.lastEpoch <= baseI || meta.lastEpoch == baseI + 1) {
+      List<ArchiveIndexStorage.Mutation> mutations = new ArrayList<>();
+      appendExactChanges(target, mutations, key, epochs, baseI);
+      return mutations;
+    }
+    if (meta.lastEpoch > targetThrough) {
+      throw new ArchivePersistenceException(
+          "Serving flush residue is ahead of the interrupted flush target");
+    }
+    verifyFlushResidue(target, key, meta, epochs, baseI);
+    return new ArrayList<>();
+  }
 
-    void appendTo(ArchiveIndexStorage.Writer target, List<ArchiveIndexStorage.Mutation> batch)
-        throws IOException {
-      if (appended.isEmpty()) {
-        return;
+  /** The last {@code expected.length} durable epochs must equal the replay and start above I. */
+  private static void verifyFlushResidue(ArchiveIndexStorage.Writer target, ExactKey key,
+      KeyMeta meta, long[] expected, long baseI) throws IOException {
+    if (meta.count < expected.length) {
+      throw residueCorrupt();
+    }
+    if (meta.mode == INLINE) {
+      verifyResidueSuffix(meta.inlineEpochs, meta.inlineEpochs.length - expected.length,
+          expected, baseI, null);
+      return;
+    }
+    if (meta.mode != PAGED_DIRECTORY) {
+      throw new ArchivePersistenceException("Unknown serving key metadata mode");
+    }
+    List<ServingIndexRecordCodec.PageDescriptor> pages = readDirectory(target, key, meta);
+    // The suffix spans whole trailing pages; find the first page it touches.
+    int startPage = pages.size() - 1;
+    long tailEntries = 0;
+    while (startPage >= 0) {
+      tailEntries += pages.get(startPage).entries();
+      if (tailEntries >= expected.length) {
+        break;
       }
-      if (meta == null) {
-        requireStrictEpochs(appended, Long.MIN_VALUE);
-        if (appended.size() <= INLINE_EPOCH_LIMIT) {
-          batch.add(ArchiveIndexStorage.put(metaKey,
-              encodeKeyMeta(KeyMeta.inline(toArray(appended)))));
-          return;
-        }
-        writeAllPages(batch, key, appended, 0);
-        batch.add(ArchiveIndexStorage.put(metaKey,
-            encodeKeyMeta(KeyMeta.paged(appended.size(), appended.get(0),
-                appended.get(appended.size() - 1)))));
-        return;
+      startPage--;
+    }
+    if (startPage < 0) {
+      throw residueCorrupt();
+    }
+    long[] region = new long[(int) tailEntries];
+    int filled = 0;
+    for (int page = startPage; page < pages.size(); page++) {
+      long started = System.nanoTime();
+      byte[] encoded;
+      try {
+        encoded = target.get(keyPageKey(key.dbName, key.rawKey, pages.get(page).pageId()));
+      } finally {
+        ServingIndexTiming.record(ServingIndexTiming.Stage.TAIL_GET, started);
       }
-      requireStrictEpochs(appended, meta.lastEpoch);
-      if (meta.mode == INLINE && meta.count + appended.size() <= INLINE_EPOCH_LIMIT) {
-        List<Long> combined = asList(meta.inlineEpochs);
-        combined.addAll(appended);
-        batch.add(ArchiveIndexStorage.put(metaKey,
-            encodeKeyMeta(KeyMeta.inline(toArray(combined)))));
-        return;
+      if (encoded == null) {
+        throw new ArchivePersistenceException("Exact serving epoch page is missing");
       }
-      if (meta.mode == INLINE) {
-        List<Long> combined = asList(meta.inlineEpochs);
-        combined.addAll(appended);
-        writeAllPages(batch, key, combined, 0);
-      } else {
-        if (meta.count % EPOCHS_PER_PAGE == 0) {
-          // A full previous page is immutable; do not read or rewrite it merely to append.
-          writeAllPages(batch, key, appended, pageCount(meta.count));
-        } else {
-          int lastPageIndex = pageCount(meta.count) - 1;
-          long tailStarted = System.nanoTime();
-          byte[] encodedPage;
-          try {
-            encodedPage = target.get(keyPageKey(key.dbName, key.rawKey, lastPageIndex));
-          } finally {
-            ServingIndexTiming.record(ServingIndexTiming.Stage.TAIL_GET, tailStarted);
-          }
-          long[] lastPage = decodeEpochPage(encodedPage);
-          List<Long> combined = asList(lastPage);
-          combined.addAll(appended);
-          writeAllPages(batch, key, combined, lastPageIndex);
-        }
+      long[] epochs = decodeEpochPage(encoded);
+      if (epochs.length != pages.get(page).entries()) {
+        throw residueCorrupt();
       }
-      batch.add(ArchiveIndexStorage.put(metaKey,
-          encodeKeyMeta(KeyMeta.paged(meta.count + appended.size(),
-              meta.firstEpoch, appended.get(appended.size() - 1)))));
+      if (filled + epochs.length > region.length) {
+        throw residueCorrupt();
+      }
+      System.arraycopy(epochs, 0, region, filled, epochs.length);
+      filled += epochs.length;
+    }
+    if (filled != region.length) {
+      throw residueCorrupt();
+    }
+    verifyResidueSuffix(region, region.length - expected.length, expected, baseI,
+        startPage > 0 ? pages.get(startPage - 1).maxEpoch() : null);
+  }
+
+  private static void verifyResidueSuffix(long[] region, int offset, long[] expected,
+      long baseI, Long precedingMaxEpoch) {
+    if (offset < 0) {
+      throw residueCorrupt();
+    }
+    // Mixed long/Long ternaries unbox both branches; keep the null predecessor explicit.
+    Long predecessor;
+    if (offset > 0) {
+      predecessor = region[offset - 1];
+    } else {
+      predecessor = precedingMaxEpoch;
+    }
+    if (predecessor != null && predecessor > baseI) {
+      throw residueCorrupt();
+    }
+    for (int index = 0; index < expected.length; index++) {
+      if (region[offset + index] != expected[index]) {
+        throw residueCorrupt();
+      }
     }
   }
 
-  private static void writeAllPages(List<ArchiveIndexStorage.Mutation> batch,
-      ExactKey key, List<Long> epochs, int firstPageIndex) {
-    for (int start = 0, page = firstPageIndex; start < epochs.size();
-        start += EPOCHS_PER_PAGE, page++) {
-      int end = StrictMathWrapper.min(start + EPOCHS_PER_PAGE, epochs.size());
-      batch.add(ArchiveIndexStorage.put(keyPageKey(key.dbName, key.rawKey, page),
-          encodeEpochPage(toArray(epochs.subList(start, end)))));
+  private static ArchivePersistenceException residueCorrupt() {
+    return new ArchivePersistenceException(
+        "Serving flush residue differs from the replayed batch");
+  }
+
+  private static List<ServingIndexRecordCodec.PageDescriptor> readDirectory(
+      ArchiveIndexStorage.Writer target, ExactKey key, KeyMeta meta) throws IOException {
+    byte[] encoded = target.get(ServingIndexKeyCodec.keyPageDirectoryKey(key.dbName, key.rawKey));
+    return ServingIndexRecordCodec.decodePageDirectory(encoded, meta.count, meta.lastEpoch);
+  }
+
+  /**
+   * Pages, directory and KeyMeta stay in one key-atomic group (S-INV-13). Pages roll on the
+   * Geth byte estimate checked before each append, so page boundaries depend only on the
+   * appended heights, never on how commits batched them; a full previous page is immutable
+   * and is never rewritten here.
+   */
+  private static void writePagedChanges(List<ArchiveIndexStorage.Mutation> batch,
+      ExactKey key, long[] epochs, int offset, byte[] encodedTail,
+      List<ServingIndexRecordCodec.PageDescriptor> pages) {
+    byte[] directoryKey = ServingIndexKeyCodec.keyPageDirectoryKey(key.dbName, key.rawKey);
+    ServingIndexRecordCodec.PageWriter writer;
+    int pageId;
+    if (pages.isEmpty()) {
+      writer = new ServingIndexRecordCodec.PageWriter();
+      pageId = 0;
+    } else {
+      ServingIndexRecordCodec.PageDescriptor tail = pages.remove(pages.size() - 1);
+      pageId = tail.pageId();
+      writer = new ServingIndexRecordCodec.PageWriter(encodedTail, tail);
+      if (writer.isFull()) {
+        pages.add(tail);
+        pageId = requireNextPageId(pageId);
+        writer = new ServingIndexRecordCodec.PageWriter();
+      }
     }
+    for (int index = offset; index < epochs.length; index++) {
+      if (writer.isFull()) {
+        emitPage(batch, key, writer, pageId, pages);
+        pageId = requireNextPageId(pageId);
+        writer = new ServingIndexRecordCodec.PageWriter();
+      }
+      writer.append(epochs[index]);
+    }
+    emitPage(batch, key, writer, pageId, pages);
+    batch.add(ArchiveIndexStorage.put(directoryKey,
+        ServingIndexRecordCodec.encodePageDirectory(pages)));
+  }
+
+  private static void emitPage(List<ArchiveIndexStorage.Mutation> batch, ExactKey key,
+      ServingIndexRecordCodec.PageWriter writer, int pageId,
+      List<ServingIndexRecordCodec.PageDescriptor> pages) {
+    batch.add(ArchiveIndexStorage.put(
+        keyPageKey(key.dbName, key.rawKey, pageId), writer.finish()));
+    pages.add(writer.descriptor(pageId));
+  }
+
+  private static int requireNextPageId(int pageId) {
+    if (pageId == Integer.MAX_VALUE) {
+      throw new ArchivePersistenceException("Serving page count exceeds addressable range");
+    }
+    return pageId + 1;
   }
 
   static byte[] keyMetaKey(String dbName, byte[] rawKey) {
@@ -1256,10 +1434,6 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
 
   private static KeyMeta decodeKeyMeta(byte[] encoded) {
     return ServingIndexRecordCodec.decodeKeyMeta(encoded, KeyMeta::new);
-  }
-
-  private static byte[] encodeEpochPage(long[] epochs) {
-    return ServingIndexRecordCodec.encodeEpochPage(epochs);
   }
 
   private static long[] decodeEpochPage(byte[] encoded) {
@@ -1295,8 +1469,14 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
     ServingIndexRecordCodec.requireStrictEpochs(epochs, previous);
   }
 
-  private static int pageCount(long count) {
-    return (int) ((count + EPOCHS_PER_PAGE - 1) / EPOCHS_PER_PAGE);
+  private static void requireStrictEpochs(long[] epochs, int from, long previous) {
+    for (int index = from; index < epochs.length; index++) {
+      long epoch = epochs[index];
+      if (epoch < 0 || epoch <= previous) {
+        throw new ArchivePersistenceException("Serving epochs are not strictly increasing");
+      }
+      previous = epoch;
+    }
   }
 
   private static long[] toArray(List<Long> epochs) {
@@ -1316,6 +1496,12 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
   }
 
   private static OptionalLong firstChange(long[] epochs, long target, long upperBound) {
+    int index = firstGreaterIndex(epochs, target);
+    return index < epochs.length && epochs[index] <= upperBound
+        ? OptionalLong.of(epochs[index]) : OptionalLong.empty();
+  }
+
+  private static int firstGreaterIndex(long[] epochs, long target) {
     int low = 0;
     int high = epochs.length;
     while (low < high) {
@@ -1326,8 +1512,7 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
         high = middle;
       }
     }
-    return low < epochs.length && epochs[low] <= upperBound
-        ? OptionalLong.of(epochs[low]) : OptionalLong.empty();
+    return low;
   }
 
   private static byte[] rollingDigest(byte[] previous, byte[] delta) {
@@ -1906,7 +2091,7 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
     }
 
     private static KeyMeta paged(long count, long firstEpoch, long lastEpoch) {
-      return new KeyMeta(PAGED, count, firstEpoch, lastEpoch, null);
+      return new KeyMeta(PAGED_DIRECTORY, count, firstEpoch, lastEpoch, null);
     }
   }
 
@@ -1915,8 +2100,20 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
     private final byte[] rawKey;
 
     ExactKey(String dbName, byte[] rawKey) {
+      this(dbName, rawKey, false);
+    }
+
+    /**
+     * Takes ownership of a caller-private key copy, e.g. the defensive copy returned by
+     * KeyChange.getRawKey(), so grouping copies each changed key once instead of twice.
+     */
+    static ExactKey owned(String dbName, byte[] privateCopy) {
+      return new ExactKey(dbName, privateCopy, true);
+    }
+
+    private ExactKey(String dbName, byte[] rawKey, boolean owned) {
       this.dbName = dbName;
-      this.rawKey = Arrays.copyOf(rawKey, rawKey.length);
+      this.rawKey = owned ? rawKey : Arrays.copyOf(rawKey, rawKey.length);
     }
 
     @Override
