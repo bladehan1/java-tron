@@ -20,8 +20,7 @@ import org.springframework.context.annotation.AnnotatedBeanDefinitionReader;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.tron.core.Wallet;
 import org.tron.core.config.args.Args;
-import org.tron.core.services.http.JsonFormat;
-import org.tron.core.services.http.Util;
+import org.tron.core.services.http.servlets.JsonFormat;
 import org.tron.protos.contract.BalanceContract.AccountBalanceRequest;
 import org.tron.protos.contract.BalanceContract.AccountBalanceResponse;
 import org.tron.protos.contract.BalanceContract.AccountIdentifier;
@@ -81,7 +80,7 @@ public class GetAccountBalanceFromArchiveServletTest {
     servlet.doPost(request("{}"), response);
 
     verify(wallet).getAccountBalanceFromStateArchive(AccountBalanceRequest.getDefaultInstance());
-    assertEquals(Util.printErrorMsg(failure), output.toString().trim());
+    assertEquals("{\"Error\":\"Archive unavailable\"}", output.toString().trim());
   }
 
   @Test

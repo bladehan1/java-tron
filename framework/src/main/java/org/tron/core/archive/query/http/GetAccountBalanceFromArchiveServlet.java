@@ -6,10 +6,10 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.tron.core.Wallet;
-import org.tron.core.services.http.JsonFormat;
-import org.tron.core.services.http.PostParams;
-import org.tron.core.services.http.RateLimiterServlet;
-import org.tron.core.services.http.Util;
+import org.tron.core.services.http.servlets.JsonFormat;
+import org.tron.core.services.http.servlets.PostParams;
+import org.tron.core.services.http.servlets.RateLimiterServlet;
+import org.tron.core.services.http.servlets.Util;
 import org.tron.protos.contract.BalanceContract;
 
 /** Experimental single-purpose endpoint for archive-versus-trace balance validation. */

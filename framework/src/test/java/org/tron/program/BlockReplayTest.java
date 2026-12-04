@@ -144,7 +144,7 @@ public class BlockReplayTest {
     ChainBaseManager chainBaseManager = mock(ChainBaseManager.class);
     when(chainBaseManager.getHeadBlockNum()).thenReturn(9L);
     when(chainBaseManager.getHeadBlockId())
-        .thenReturn(new BlockId(Sha256Hash.of(true, new byte[] {1}), 9));
+        .thenReturn(new BlockId(Sha256Hash.of(new byte[] {1}), 9));
 
     assertThrows(IllegalArgumentException.class,
         () -> BlockReplay.replay(input, tronNetDelegate, chainBaseManager,

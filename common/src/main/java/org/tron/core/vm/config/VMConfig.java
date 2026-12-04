@@ -8,8 +8,6 @@ import org.tron.common.parameter.CommonParameter;
  */
 public class VMConfig {
 
-  private static boolean vmTraceCompressed = false;
-
   @Setter
   private static boolean vmTrace = false;
 
@@ -47,7 +45,10 @@ public class VMConfig {
     public boolean allowTvmOsaka;
     public boolean allowHardenResourceCalculation;
     public boolean energyLimitHardFork;
+    public boolean allowStrictEcdsaValidation;
     public boolean allowOptimizeTvmStorageKey;
+    public boolean allowTvmVotePowerOptimization;
+    public boolean allowTvmResourceOptimization;
   }
 
   // HEAD / block-processing config, written by the consensus path; read by everyone with no
@@ -89,10 +90,6 @@ public class VMConfig {
 
   public static boolean vmTrace() {
     return vmTrace;
-  }
-
-  public static boolean vmTraceCompressed() {
-    return vmTraceCompressed;
   }
 
   public static void initVmHardFork(boolean pass) {
@@ -211,6 +208,18 @@ public class VMConfig {
     globalSnapshot.allowOptimizeTvmStorageKey = allow == 1;
   }
 
+  public static void initAllowTvmVotePowerOptimization(long allow) {
+    globalSnapshot.allowTvmVotePowerOptimization = allow == 1;
+  }
+
+  public static void initAllowTvmResourceOptimization(long allow) {
+    globalSnapshot.allowTvmResourceOptimization = allow == 1;
+  }
+
+  public static void initAllowStrictEcdsaValidation(long allow) {
+    globalSnapshot.allowStrictEcdsaValidation = allow == 1;
+  }
+
   public static boolean getEnergyLimitHardFork() {
     Snapshot local = localSnapshot.get();
     return local == null ? CommonParameter.ENERGY_LIMIT_HARD_FORK
@@ -323,5 +332,17 @@ public class VMConfig {
 
   public static boolean allowOptimizeTvmStorageKey() {
     return current().allowOptimizeTvmStorageKey;
+  }
+
+  public static boolean allowTvmVotePowerOptimization() {
+    return current().allowTvmVotePowerOptimization;
+  }
+
+  public static boolean allowTvmResourceOptimization() {
+    return current().allowTvmResourceOptimization;
+  }
+
+  public static boolean allowStrictEcdsaValidation() {
+    return current().allowStrictEcdsaValidation;
   }
 }
