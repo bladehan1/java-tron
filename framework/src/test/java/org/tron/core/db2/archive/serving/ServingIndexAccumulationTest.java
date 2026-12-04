@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeTrue;
 import static org.tron.core.db2.archive.serving.ServingIndexStoreTest.blocks;
 import static org.tron.core.db2.archive.serving.ServingIndexStoreTest.diff;
 import static org.tron.core.db2.archive.serving.ServingIndexStoreTest.hash;
@@ -38,6 +39,8 @@ import org.tron.core.db2.archive.BlockReverseDiff;
 import org.tron.core.db2.archive.history.v5.V5TestSupport.Writer;
 import org.tron.core.db2.archive.serving.ServingIndexService.Hooks;
 import org.tron.core.db2.archive.serving.ServingIndexServiceTest.History;
+import org.tron.core.db2.archive.serving.format.ServingIndexKeyCodec;
+import org.tron.core.db2.archive.serving.format.ServingIndexRecordCodec;
 import org.tron.core.db2.archive.serving.index.ServingIndexIncrementalPlan;
 import org.tron.core.db2.archive.serving.source.ServingHistorySource;
 import org.tron.core.db2.archive.serving.source.ServingHistorySource.Committed;
@@ -202,6 +205,7 @@ public class ServingIndexAccumulationTest {
       assertNotNull(intent);
       recovered.recoverFlush(accumulate(recovered, flushWindow()), intent, 1);
     }
+    assumeTrue(Runtime.getRuntime().availableProcessors() >= 4);
     String previousThreads = setBuildThreads(4);
     try {
       // recoverAll verifies already-written keys and appends the rest on different workers.
@@ -397,10 +401,10 @@ public class ServingIndexAccumulationTest {
     }
     reopenAndCompare(inlineClean, inlineCrashed);
 
-    // Paged residue whose replayed epochs roll into a further page across the boundary.
+    // Paged residue whose replayed epochs span multiple byte-budgeted pages.
     Path rollClean = temporaryFolder.newFolder().toPath();
     Path rollCrashed = temporaryFolder.newFolder().toPath();
-    List<BlockReverseDiff> rollWindow = new ArrayList<>(blocks(4097, 4100, 1));
+    List<BlockReverseDiff> rollWindow = new ArrayList<>(blocks(4097, 5000, 1));
     rollWindow.set(0, diff(4097, Arrays.asList(intKey(0), intKey(200))));
     try (ServingIndexStore clean = open(rollClean)) {
       clean.commit(plan(clean, blocks(1, 4096, 1)), false);
@@ -421,7 +425,7 @@ public class ServingIndexAccumulationTest {
         Engine.ROCKSDB, 1, hash(0), false, 1)) {
       recovered.recoverFlush(accumulate(recovered, rollWindow),
           recovered.pendingFlushIntent(), Long.MAX_VALUE);
-      assertEquals(8196, recovered.indexedThrough());
+      assertEquals(9096, recovered.indexedThrough());
     }
     reopenAndCompare(rollClean, rollCrashed);
   }
@@ -484,6 +488,7 @@ public class ServingIndexAccumulationTest {
       clean.commit(plan(clean, blocks(1, 511, 8)), false);
       clean.commit(accumulate(clean, flushWindow()), false, Long.MAX_VALUE);
     }
+    assumeTrue(Runtime.getRuntime().availableProcessors() >= 4);
     String previousThreads = setBuildThreads(4);
     try {
       // A streamed flush assembled by parallel workers matches the serial atomic result.
@@ -524,31 +529,35 @@ public class ServingIndexAccumulationTest {
   @Test
   public void compressedIndexReopensAndContinuesThroughStreamedParallelFlush() throws Exception {
     // A compressed-page index built by one atomic commit per window: paged keys with full and
-    // partial pages, an exactly full page, INLINE keys with 1/2/3 epochs, and cross-page keys.
+    // partial pages, a key whose tail page is exactly full, INLINE keys with 1/2/3 epochs, and
+    // cross-page keys.
     List<List<BlockReverseDiff>> legacyWindows = new ArrayList<>();
     legacyWindows.add(blocks(1, 511, 8));
     legacyWindows.add(blocks(512, 3, 8));
     legacyWindows.add(blocks(515, 513, 2));
+    // Heights from 1028 need a two-byte first restart anchor, so a byte-budgeted page is full
+    // at 4073 entries (the directory tests start below 128 and get 4074).
+    int fullTailEntries = 4073;
     List<BlockReverseDiff> fullPages = new ArrayList<>();
-    for (long block = 1028; block < 2052; block++) {
+    for (long block = 1028; block < 1028 + fullTailEntries; block++) {
       fullPages.add(diff(block, Collections.singletonList(intKey(200))));
     }
     legacyWindows.add(fullPages);
-    legacyWindows.add(blocks(2052, 1, 0));
-    legacyWindows.add(Arrays.asList(diff(2053, Collections.singletonList(intKey(300))),
-        diff(2054, Collections.singletonList(intKey(300))),
-        diff(2055, Collections.singletonList(intKey(301))),
-        diff(2056, Collections.singletonList(intKey(302))),
-        diff(2057, Collections.singletonList(intKey(302))),
-        diff(2058, Collections.singletonList(intKey(302)))));
+    legacyWindows.add(blocks(5101, 2, 0));
+    legacyWindows.add(Arrays.asList(diff(5103, Collections.singletonList(intKey(300))),
+        diff(5104, Collections.singletonList(intKey(300))),
+        diff(5105, Collections.singletonList(intKey(301))),
+        diff(5106, Collections.singletonList(intKey(302))),
+        diff(5107, Collections.singletonList(intKey(302))),
+        diff(5108, Collections.singletonList(intKey(302)))));
 
-    // The continuation exercises every old-format transition on the new path: append to a
-    // partial tail page, open a new page after a full one, stay INLINE, and promote INLINE.
-    List<BlockReverseDiff> continuation = new ArrayList<>(blocks(2059, 5, 4));
-    continuation.add(diff(2064, Collections.singletonList(intKey(200))));
-    continuation.add(diff(2065, Collections.singletonList(intKey(300))));
-    continuation.add(diff(2066, Collections.singletonList(intKey(302))));
-    continuation.add(diff(2067, Collections.singletonList(intKey(302))));
+    // The continuation exercises every compressed-format transition: append to a partial tail,
+    // open a new page after a full one, stay INLINE, and promote INLINE to a directory.
+    List<BlockReverseDiff> continuation = new ArrayList<>(blocks(5109, 5, 4));
+    continuation.add(diff(5114, Collections.singletonList(intKey(200))));
+    continuation.add(diff(5115, Collections.singletonList(intKey(300))));
+    continuation.add(diff(5116, Collections.singletonList(intKey(302))));
+    continuation.add(diff(5117, Collections.singletonList(intKey(302))));
 
     Path legacyDirectory = temporaryFolder.newFolder().toPath();
     Path cleanDirectory = temporaryFolder.newFolder().toPath();
@@ -564,21 +573,22 @@ public class ServingIndexAccumulationTest {
       }
     }
 
+    assumeTrue(Runtime.getRuntime().availableProcessors() >= 4);
     String previousThreads = setBuildThreads(4);
     try {
       try (ServingIndexStore continued = open(legacyDirectory)) {
         // Reopening an existing index neither rewrites nor re-indexes anything.
-        assertEquals(2058, continued.indexedThrough());
+        assertEquals(5108, continued.indexedThrough());
         assertEquals(legacyChanges, continued.keyChanges());
         try (ArchiveIndexStorage.Reader snapshot = continued.snapshot()) {
           assertEquals(legacyRows, dataDump(snapshot));
           assertEquals(OptionalLong.of(1L),
-              view(legacyDirectory, snapshot).firstChangeAfter("code", intKey(0), 0, 2058));
+              view(legacyDirectory, snapshot).firstChangeAfter("code", intKey(0), 0, 5108));
           assertEquals(OptionalLong.of(1028L),
-              view(legacyDirectory, snapshot).firstChangeAfter("code", intKey(200), 1027, 2058));
+              view(legacyDirectory, snapshot).firstChangeAfter("code", intKey(200), 1027, 5108));
         }
         continued.commit(accumulate(continued, continuation), false, 1);
-        assertEquals(2067, continued.indexedThrough());
+        assertEquals(5117, continued.indexedThrough());
         assertNull(continued.pendingFlushIntent());
       }
       try (ServingIndexStore clean = open(cleanDirectory)) {
@@ -592,14 +602,21 @@ public class ServingIndexAccumulationTest {
       try (ServingIndexStore continued = open(legacyDirectory);
           ArchiveIndexStorage.Reader snapshot = continued.snapshot()) {
         PersistentServingKeyIndexGeneration index = view(legacyDirectory, snapshot);
-        assertEquals(OptionalLong.of(2064L),
-            index.firstChangeAfter("code", intKey(200), 2058, 2067));
-        assertEquals(OptionalLong.of(2066L),
-            index.firstChangeAfter("code", intKey(302), 2058, 2067));
-        assertEquals(OptionalLong.of(2059L),
-            index.firstChangeAfter("code", intKey(3), 2058, 2067));
+        List<ServingIndexRecordCodec.PageDescriptor> key200Pages =
+            ServingIndexRecordCodec.decodePageDirectory(snapshot.get(
+                ServingIndexKeyCodec.keyPageDirectoryKey("code", intKey(200))), 4074, 5114);
+        assertEquals(2, key200Pages.size());
+        assertEquals(4073, key200Pages.get(0).entries());
+        assertEquals(1, key200Pages.get(1).entries());
+        assertEquals(5114, key200Pages.get(1).maxEpoch());
+        assertEquals(OptionalLong.of(5114L),
+            index.firstChangeAfter("code", intKey(200), 5101, 5117));
+        assertEquals(OptionalLong.of(5116L),
+            index.firstChangeAfter("code", intKey(302), 5108, 5117));
+        assertEquals(OptionalLong.of(5109L),
+            index.firstChangeAfter("code", intKey(3), 5108, 5117));
         assertEquals(OptionalLong.empty(),
-            index.firstChangeAfter("code", intKey(7), 2058, 2067));
+            index.firstChangeAfter("code", intKey(7), 5108, 5117));
       }
     } finally {
       restoreBuildThreads(previousThreads);

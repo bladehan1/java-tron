@@ -1310,11 +1310,17 @@ public final class PersistentServingKeyIndexGeneration implements PinnedServingK
         throw new ArchivePersistenceException("Exact serving epoch page is missing");
       }
       long[] epochs = decodeEpochPage(encoded);
+      if (epochs.length != pages.get(page).entries()) {
+        throw residueCorrupt();
+      }
       if (filled + epochs.length > region.length) {
         throw residueCorrupt();
       }
       System.arraycopy(epochs, 0, region, filled, epochs.length);
       filled += epochs.length;
+    }
+    if (filled != region.length) {
+      throw residueCorrupt();
     }
     verifyResidueSuffix(region, region.length - expected.length, expected, baseI,
         startPage > 0 ? pages.get(startPage - 1).maxEpoch() : null);

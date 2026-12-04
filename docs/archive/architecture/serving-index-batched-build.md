@@ -1,15 +1,15 @@
-# Serving Index batched build (compatible, no format change)
+# Serving Index batched build (V1 compatible format)
 
-Status: **V1 of the Geth-aligned build pipeline** (as of 2026-11-24). This change only
-affects how the exact key index is *built*. It does not change any persistent encoding, so an
-index written by PR #55 opens and keeps appending from its durable progress `I`.
+Status: **V1 historical reference** (as of 2026-11-24). The fixed-page encoding and
+`prepareExactChanges` discussion below apply only to V1. For V2, read
+[Serving Index compressed pages](serving-index-compressed-pages.md): its codec, directory layout,
+residue verification and V1-open rejection are different.
 
 The resync variant (**V2**) keeps this build pipeline and its shutdown/recovery behavior but
-replaces the fixed pages with compressed pages and a page directory; see
-[Serving Index compressed pages](serving-index-compressed-pages.md). V2 is rebuilt from History
-and must not open or append to a V1 fixed-page index.
+replaces the fixed pages with compressed pages and a page directory. V2 is rebuilt from History;
+it rejects a V1 fixed-page index at open with `INDEX_INCOMPATIBLE`, before any write.
 
-## What stays byte-identical
+## What stays byte-identical (V1, relative to PR #55)
 
 | Record | Key prefix | Encoding |
 |---|---|---|
@@ -96,7 +96,9 @@ calls `recoverFlush`. Per key:
 
 For paged keys the suffix is read from the fixed-size pages it touches; when it starts at a
 page boundary the preceding page is read too so the "nothing else above `I`" check has an
-entry to compare. Recovery is idempotent and may itself be interrupted.
+entry to compare. V2 reads the trailing pages through the page directory instead and requires
+each decoded page to match its descriptor's entry count. Recovery is idempotent and may itself
+be interrupted.
 
 ## Shutdown and failure ownership
 
@@ -107,8 +109,8 @@ next open. A writer that recovery has not installed yet is also closed when repl
 preparation throws an `Error`. The LIVE lag limit is evaluated on every build step, including
 while a round is still accumulating.
 
-**Downgrade note:** do not downgrade while an intent exists. The PR #55 build neither reads
-nor deletes it, and its old R-IDEM rule has two outcomes:
+**Downgrade note (V1 ↔ PR #55):** do not downgrade while an intent exists. The PR #55 build
+neither reads nor deletes it, and its old R-IDEM rule has two outcomes:
 
 - If any durable key has more than one epoch above `I`, the old build rejects it with
   `INDEX_CORRUPT` and stops without advancing `I`; reopening with this build can still recover.
@@ -117,7 +119,8 @@ nor deletes it, and its old R-IDEM rule has two outcomes:
   because its base no longer equals the descriptor's `I`, which needs manual handling.
 
 Neither case silently corrupts History, but the second can leave a stale intent that blocks
-this build at open. Finish the recovery with this build before downgrading.
+this build at open. Finish the recovery with this build before downgrading. V2 differs: it
+refuses to open a V1 fixed-page index at all, and a V1 or PR #55 binary cannot decode V2 pages.
 
 ## Configuration
 
@@ -135,7 +138,7 @@ longer exist.
 ## Tests
 
 `ServingIndexAccumulationTest` covers accumulation, the flush protocol, recovery at every
-injection point, old-`I` query bounds, legacy solo residue and a PR #55-shaped index that
+injection point, old-`I` query bounds, legacy solo residue and a compressed-page index that
 reopens untouched and continues through a streamed parallel flush.
 `ServingIndexParallelBuildTest` covers serial/parallel row equality, GET-count equality,
 completion-order delivery and worker failure, including a sink `Error` with workers still

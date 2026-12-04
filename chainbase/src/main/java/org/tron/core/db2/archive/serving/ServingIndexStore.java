@@ -21,6 +21,8 @@ import org.tron.core.db2.archive.history.io.ArchiveFileDurability;
 import org.tron.core.db2.archive.serving.PersistentServingKeyIndexGeneration.Descriptor;
 import org.tron.core.db2.archive.serving.PersistentServingKeyIndexGeneration.ExactKey;
 import org.tron.core.db2.archive.serving.PersistentServingKeyIndexGeneration.PersistentStoreCoverage;
+import org.tron.core.db2.archive.serving.format.ServingIndexKeyCodec;
+import org.tron.core.db2.archive.serving.format.ServingIndexRecordCodec;
 import org.tron.core.db2.archive.serving.index.ServingIndexIncrementalPlan;
 import org.tron.core.db2.archive.serving.status.ServingFailure.Reason;
 import org.tron.core.db2.archive.serving.status.ServingFailure.ServingFaultException;
@@ -40,7 +42,8 @@ import org.tron.core.db2.stateroot.format.PathStateStoreManifest.Engine;
  * directory; it does not reuse the fixed-page V1 index. A flush fitting one write still commits
  * its index data, the 27 coverage rows and the descriptor in one {@code sync} batch (S-INV-3);
  * a larger flush writes a durable intent and key-atomic data batches first and publishes
- * coverage and progress last. R-IDEM still recovers interrupted solo writes by older versions.
+ * coverage and progress last. R-IDEM recovers single-block residues written without progress
+ * in the resync format; V1 fixed-page indexes are rejected at open.
  *
  * <p>Only the serving build thread writes. Query leases take native snapshots on this handle
  * through {@link #snapshot()}, never through the static open registry (ch04 §3.11).
@@ -165,6 +168,10 @@ final class ServingIndexStore implements Closeable {
       throw new ServingFaultException(Reason.INDEX_CORRUPT,
           "Serving Store coverage differs from its progress descriptor", corrupt);
     }
+    // Reject V1 fixed pages before any maintenance or recovery write. This reads every KeyMeta
+    // once per open; it finds no early exit because a database touched by both formats can
+    // keep a legacy fixed-page key behind a V2 directory key.
+    requireResyncCompatible(writer);
     byte[] encodedState = writer.get(STATE_KEY);
     ServingStateRecord record;
     List<Mutation> maintenance = new ArrayList<>();
@@ -191,6 +198,30 @@ final class ServingIndexStore implements Closeable {
     FlushIntent pendingIntent = readPendingIntent(writer, descriptor);
     return new ServingIndexStore(directory, engine, writer, descriptor, record, false,
         pendingIntent);
+  }
+
+  /**
+   * Rejects a V1 fixed-page KeyMeta before any write. The scan covers the whole keyspace: a
+   * database touched by both formats can hold a legacy fixed-page key behind a V2 directory
+   * key, so no early exit is sound. An INLINE-only index carries no page data and is
+   * byte-compatible. Only the metadata mode is checked, never page contents.
+   */
+  private static void requireResyncCompatible(ArchiveIndexStorage.Writer writer)
+      throws IOException {
+    try (ArchiveIndexStorage.Reader snapshot = writer.openSnapshot();
+        ArchiveIndexStorage.Cursor cursor = snapshot.cursor()) {
+      cursor.seek(new byte[]{ServingIndexKeyCodec.KEY_META_PREFIX});
+      ArchiveIndexStorage.KeyValue row;
+      while ((row = cursor.next()) != null
+          && row.getKey()[0] == ServingIndexKeyCodec.KEY_META_PREFIX) {
+        byte mode = ServingIndexRecordCodec.decodeKeyMeta(row.getValue(),
+            (m, count, first, last, inline) -> m);
+        if (mode == ServingIndexRecordCodec.PAGED) {
+          throw new ServingFaultException(Reason.INDEX_INCOMPATIBLE,
+              "Serving V1 fixed-page index requires a fresh resync");
+        }
+      }
+    }
   }
 
   /** Decodes and validates the recovery intent of an interrupted multi-write flush. */
