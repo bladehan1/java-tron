@@ -156,7 +156,9 @@ public class ServingIndexStoreTest {
   @Test(timeout = 120_000)
   public void interruptedLegacySoloConvergesWithNewAtomicWriter() throws Exception {
     int keys = 8;
-    // Residue keys cover absent/inline/inline-to-page and partial/full page transitions.
+    // Residue keys cover absent, inline, the INLINE limit, promotion to a page on the solo
+    // append, and tails of several sizes (511/512/513 straddle a V1 fixed-page boundary;
+    // byte-budgeted pages hold about 4074 entries, so every tail here is a partial page).
     int[] prior = {0, 1, 4, 5, 511, 512, 513, 520};
     List<BlockReverseDiff> prefix = new ArrayList<>();
     for (int round = 0; round < 520; round++) {
@@ -353,6 +355,22 @@ public class ServingIndexStoreTest {
 
   static byte[] hash(long value) {
     return ByteBuffer.allocate(32).putLong(value).array();
+  }
+
+  /** Overrides the build-thread count; the returned value restores the JVM-supplied one. */
+  static String setBuildThreads(int threads) {
+    String previous = System.getProperty(ServingIndexParallelAppender.THREADS_PROPERTY);
+    System.setProperty(ServingIndexParallelAppender.THREADS_PROPERTY,
+        Integer.toString(threads));
+    return previous;
+  }
+
+  static void restoreBuildThreads(String previous) {
+    if (previous == null) {
+      System.clearProperty(ServingIndexParallelAppender.THREADS_PROPERTY);
+    } else {
+      System.setProperty(ServingIndexParallelAppender.THREADS_PROPERTY, previous);
+    }
   }
 
   /** Expected epoch lists per key. */
