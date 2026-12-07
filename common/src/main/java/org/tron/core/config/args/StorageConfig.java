@@ -153,7 +153,7 @@ public class StorageConfig {
     private long maxSegmentSize = 1073741824L;
     private int queueCapacity = 256;
     private String servingIndexEngine = "ROCKSDB";
-    private NativeDbConfig servingIndex = NativeDbConfig.large();
+    private NativeDbConfig servingIndex = NativeDbConfig.servingIndex();
     private StateArchiveHotStoreConfig hotStore = new StateArchiveHotStoreConfig();
     private StateArchiveAppendFileConfig appendFile = new StateArchiveAppendFileConfig();
 
@@ -404,6 +404,12 @@ public class StorageConfig {
       config.writeBufferSize = 64 * 1024 * 1024;
       config.targetFileSizeBase = 64L * 1024 * 1024;
       config.maxBytesForLevelBase = 256L * 1024 * 1024;
+      return config;
+    }
+
+    private static NativeDbConfig servingIndex() {
+      NativeDbConfig config = large();
+      config.cacheSize = 256L * 1024 * 1024;
       return config;
     }
 

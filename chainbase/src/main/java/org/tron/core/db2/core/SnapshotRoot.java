@@ -46,6 +46,15 @@ public class SnapshotRoot extends AbstractSnapshot<byte[], byte[]> {
   private static final List<String> CACHE_DBS = CommonParameter.getInstance()
       .getStorage().getCacheDbs();
 
+  // Refill protocol for the shared root cache. Writes to one root must stay serialized
+  // (SnapshotManager runs them one at a time); readers call get() concurrently.
+  // - get() captures cacheGen before db.get and refills only if cacheGen is unchanged.
+  // - A writer completes the db write, then advances cacheGen under cacheLock, then publishes
+  //   the cache entries.
+  // - The refill rechecks cacheGen and writes the cache while holding the same cacheLock.
+  private final Object cacheLock = new Object();
+  private volatile long cacheGen = 0L;
+
   public SnapshotRoot(DB<byte[], byte[]> db) {
     this.db = db;
     solidity = this;
@@ -83,9 +92,10 @@ public class SnapshotRoot extends AbstractSnapshot<byte[], byte[]> {
       return cache.getBytes();
     }
     long nativeStarted = ExecutionAttribution.sample(getDbName(), "database");
+    long observed = this.cacheGen;
     byte[] value = db.get(key);
     ExecutionAttribution.sampled(getDbName(), "database", nativeStarted, 0, false);
-    putCache(key, value);
+    refillCache(key, value, observed);
     ExecutionAttribution.sampled(getDbName(), "root", readStarted, 0, false);
     return value;
   }
@@ -380,13 +390,29 @@ public class SnapshotRoot extends AbstractSnapshot<byte[], byte[]> {
 
   private void putCache(byte[] key, byte[] value) {
     if (cached()) {
+      synchronized (this.cacheLock) {
+        this.cacheGen++;
+      }
       cache.put(WrappedByteArray.of(key), WrappedByteArray.of(value));
     }
   }
 
   private void putCache(Map<WrappedByteArray, WrappedByteArray> values) {
     if (cached()) {
+      synchronized (this.cacheLock) {
+        this.cacheGen++;
+      }
       values.forEach(cache::put);
+    }
+  }
+
+  private void refillCache(byte[] key, byte[] value, long observed) {
+    if (cached() && this.cacheGen == observed) {
+      synchronized (this.cacheLock) {
+        if (this.cacheGen == observed) {
+          cache.put(WrappedByteArray.of(key), WrappedByteArray.of(value));
+        }
+      }
     }
   }
 

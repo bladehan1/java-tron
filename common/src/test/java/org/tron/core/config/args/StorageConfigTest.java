@@ -106,6 +106,7 @@ public class StorageConfigTest {
     StorageConfig beanDefaults = new StorageConfig();
     assertEquals(67108864,
         beanDefaults.getStateArchive().getServingIndex().getWriteBufferSize());
+    assertEquals(268435456L, beanDefaults.getStateArchive().getServingIndex().getCacheSize());
     assertEquals(67108864,
         beanDefaults.getStateArchive().getHotStore().getDbSettings().getWriteBufferSize());
     assertEquals(134217728,
@@ -113,7 +114,7 @@ public class StorageConfigTest {
     StorageConfig defaults = StorageConfig.fromConfig(withRef());
     assertEquals(67108864,
         defaults.getStateArchive().getServingIndex().getWriteBufferSize());
-    assertEquals(33554432L,
+    assertEquals(268435456L,
         defaults.getStateArchive().getServingIndex().getCacheSize());
     assertNotSame(defaults.getStateArchive().getServingIndex(),
         defaults.getStateArchive().getHotStore().getDbSettings());
@@ -128,6 +129,7 @@ public class StorageConfigTest {
         "storage.pathStateRoot.dbSettings.small.cacheSize = 1048576\n"
             + "storage.pathStateRoot.dbSettings.giant.maxOpenFiles = 321\n"
             + "storage.stateArchive.servingIndex.writeBufferSize = 8388608\n"
+            + "storage.stateArchive.servingIndex.cacheSize = 33554432\n"
             + "storage.stateArchive.hotStore.dbSettings.writeBufferSize = 4194304"));
     assertEquals(1048576L,
         configured.getPathStateRoot().getDbSettings().getSmall().getCacheSize());
@@ -135,6 +137,7 @@ public class StorageConfigTest {
         configured.getPathStateRoot().getDbSettings().getGiant().getMaxOpenFiles());
     assertEquals(8388608,
         configured.getStateArchive().getServingIndex().getWriteBufferSize());
+    assertEquals(33554432L, configured.getStateArchive().getServingIndex().getCacheSize());
     assertEquals(4194304,
         configured.getStateArchive().getHotStore().getDbSettings().getWriteBufferSize());
     assertEquals(67108864,
