@@ -5,7 +5,6 @@ import static org.tron.common.math.Maths.max;
 import static org.tron.common.math.Maths.min;
 import static org.tron.common.utils.Commons.adjustBalance;
 import static org.tron.core.Constant.TRANSACTION_MAX_BYTE_SIZE;
-import static org.tron.core.exception.BadBlockException.TypeEnum.CALC_MERKLE_ROOT_FAILED;
 import static org.tron.protos.Protocol.Transaction.Contract.ContractType.TransferContract;
 import static org.tron.protos.Protocol.Transaction.Result.contractResult.SUCCESS;
 
@@ -15,6 +14,12 @@ import com.google.common.collect.Lists;
 import com.google.common.primitives.Longs;
 import com.google.protobuf.ByteString;
 import io.prometheus.client.Histogram;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -25,7 +30,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -48,13 +55,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.collections4.CollectionUtils;
 import org.bouncycastle.util.encoders.Hex;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Component;
-import org.tron.api.GrpcAPI;
 import org.tron.api.GrpcAPI.TransactionInfoList;
 import org.tron.common.args.GenesisBlock;
 import org.tron.common.bloom.Bloom;
 import org.tron.common.cron.CronExpression;
+import org.tron.common.crypto.SignUtils;
 import org.tron.common.es.ExecutorServiceManager;
 import org.tron.common.exit.ExitManager;
 import org.tron.common.logsfilter.EventPluginLoader;
@@ -62,21 +68,23 @@ import org.tron.common.logsfilter.FilterQuery;
 import org.tron.common.logsfilter.capsule.BlockFilterCapsule;
 import org.tron.common.logsfilter.capsule.BlockLogTriggerCapsule;
 import org.tron.common.logsfilter.capsule.ContractTriggerCapsule;
-import org.tron.common.logsfilter.capsule.FilterTriggerCapsule;
 import org.tron.common.logsfilter.capsule.LogsFilterCapsule;
 import org.tron.common.logsfilter.capsule.SolidityTriggerCapsule;
 import org.tron.common.logsfilter.capsule.TransactionLogTriggerCapsule;
 import org.tron.common.logsfilter.capsule.TriggerCapsule;
+import org.tron.common.logsfilter.queue.FilterCapsuleQueue;
 import org.tron.common.logsfilter.trigger.ContractEventTrigger;
 import org.tron.common.logsfilter.trigger.ContractLogTrigger;
 import org.tron.common.logsfilter.trigger.ContractTrigger;
 import org.tron.common.logsfilter.trigger.Trigger;
+import org.tron.common.math.StrictMathWrapper;
 import org.tron.common.overlay.message.Message;
 import org.tron.common.parameter.CommonParameter;
 import org.tron.common.prometheus.MetricKeys;
 import org.tron.common.prometheus.MetricLabels;
 import org.tron.common.prometheus.Metrics;
 import org.tron.common.runtime.RuntimeImpl;
+import org.tron.common.storage.metric.ArchiveDbSizeMetrics;
 import org.tron.common.utils.ByteArray;
 import org.tron.common.utils.JsonUtil;
 import org.tron.common.utils.Pair;
@@ -89,7 +97,11 @@ import org.tron.consensus.base.Param.Miner;
 import org.tron.core.ChainBaseManager;
 import org.tron.core.Constant;
 import org.tron.core.Wallet;
+import org.tron.core.actuator.ActuatorConstant;
 import org.tron.core.actuator.ActuatorCreator;
+import org.tron.core.archive.checkpoint.StateArchiveCheckpointStartup;
+import org.tron.core.archive.query.StateArchiveQuerySessions;
+import org.tron.core.archive.startup.StateArchiveStartup;
 import org.tron.core.capsule.AccountCapsule;
 import org.tron.core.capsule.BlockBalanceTraceCapsule;
 import org.tron.core.capsule.BlockCapsule;
@@ -113,8 +125,61 @@ import org.tron.core.db.api.EnergyPriceHistoryLoader;
 import org.tron.core.db.api.MigrateTurkishKeyHelper;
 import org.tron.core.db.api.MoveAbiHelper;
 import org.tron.core.db2.ISession;
+import org.tron.core.db2.archive.ArchiveDiskRedLine;
+import org.tron.core.db2.archive.ArchiveStoreScope;
+import org.tron.core.db2.archive.BlockSnapshotMeta;
+import org.tron.core.db2.archive.OldValue;
+import org.tron.core.db2.archive.checkpoint.StateArchiveAppendFileRuntime;
+import org.tron.core.db2.archive.checkpoint.StateArchiveCheckpointMaterializer;
+import org.tron.core.db2.archive.checkpoint.StateArchiveHotCheckpointMaterializer;
+import org.tron.core.db2.archive.checkpoint.authority.ArchiveFormatAdmissionValidator.Result;
+import org.tron.core.db2.archive.history.hot.StateArchiveHotStore;
+import org.tron.core.db2.archive.history.store.ArchiveHistoryWriter;
+import org.tron.core.db2.archive.query.HistoricalQueryAdmission;
+import org.tron.core.db2.archive.query.account.HistoricalAccountAssetBalanceResolver;
+import org.tron.core.db2.archive.query.account.HistoricalAccountAssetPrefixResolver;
+import org.tron.core.db2.archive.query.account.HistoricalAccountBalanceReader;
+import org.tron.core.db2.archive.query.latest.LatestStateGenerationAdapter;
+import org.tron.core.db2.archive.query.latest.LatestStateGenerationCoordinatorFactory;
+import org.tron.core.db2.archive.query.session.HistoricalQuerySession;
+import org.tron.core.db2.archive.query.snapshot.ArchivePointSnapshot;
+import org.tron.core.db2.archive.query.snapshot.StateArchiveCheckpointReadSnapshot;
+import org.tron.core.db2.archive.runtime.StateArchiveRuntimeOwner;
+import org.tron.core.db2.checkpoint.common.CommonCheckpointFile;
+import org.tron.core.db2.checkpoint.common.CommonCheckpointHotRecovery;
+import org.tron.core.db2.checkpoint.common.CommonCheckpointRecoveryStateAdapter;
+import org.tron.core.db2.checkpoint.common.CommonCheckpointRedoCoordinator;
+import org.tron.core.db2.checkpoint.common.CommonCheckpointRuntime;
+import org.tron.core.db2.checkpoint.common.CommonCheckpointRuntimeAttachment;
+import org.tron.core.db2.checkpoint.common.CommonCheckpointRuntimeOwner;
+import org.tron.core.db2.checkpoint.common.format.CommonCheckpointBaseline;
+import org.tron.core.db2.checkpoint.common.format.CommonCheckpointBaselineFile;
+import org.tron.core.db2.checkpoint.common.format.CommonCheckpointFormat;
+import org.tron.core.db2.checkpoint.common.materialize.CommonCheckpointMaterializedStore;
+import org.tron.core.db2.checkpoint.common.materialize.CommonCheckpointMaterializer;
+import org.tron.core.db2.checkpoint.common.materialize.CommonCheckpointTarget;
+import org.tron.core.db2.checkpoint.common.payload.CommonCheckpointPayload;
 import org.tron.core.db2.core.Chainbase;
+import org.tron.core.db2.core.ChainbaseCheckpointMaterializer;
 import org.tron.core.db2.core.SnapshotManager;
+import org.tron.core.db2.core.metrics.ExecutionAttribution;
+import org.tron.core.db2.core.p66.P66LaneStartup;
+import org.tron.core.db2.stateroot.PathStateCheckpointMaterializer;
+import org.tron.core.db2.stateroot.PathStateLayerLimits;
+import org.tron.core.db2.stateroot.PathStatePhysicalOverlayHead;
+import org.tron.core.db2.stateroot.PathStatePhysicalStoreSet;
+import org.tron.core.db2.stateroot.PathStateRebuildCoordinator.SnapshotIdentity;
+import org.tron.core.db2.stateroot.PathStateRoot;
+import org.tron.core.db2.stateroot.commitment.PathStateBlockTransition;
+import org.tron.core.db2.stateroot.commitment.PathStateCanonicalizer;
+import org.tron.core.db2.stateroot.commitment.PathStateCanonicalizer.P66Phase;
+import org.tron.core.db2.stateroot.format.PathStateRootMetadata;
+import org.tron.core.db2.stateroot.format.PathStateStoreManifest;
+import org.tron.core.db2.stateroot.physical.PathStatePhysicalRuntimeAdmission;
+import org.tron.core.db2.stateroot.physical.PathStatePhysicalSnapshotHead;
+import org.tron.core.db2.stateroot.rebuild.PathStateNativeSnapshotSource;
+import org.tron.core.db2.stateroot.runtime.PathStateHead;
+import org.tron.core.db2.stateroot.runtime.PathStateRuntimeAttachment;
 import org.tron.core.exception.AccountResourceInsufficientException;
 import org.tron.core.exception.BadBlockException;
 import org.tron.core.exception.BadItemException;
@@ -143,7 +208,6 @@ import org.tron.core.metrics.MetricsUtil;
 import org.tron.core.service.MortgageService;
 import org.tron.core.service.RewardViCalService;
 import org.tron.core.services.event.exception.EventException;
-import org.tron.core.services.jsonrpc.TronJsonRpcImpl;
 import org.tron.core.store.AccountAssetStore;
 import org.tron.core.store.AccountIdIndexStore;
 import org.tron.core.store.AccountIndexStore;
@@ -177,7 +241,6 @@ import org.tron.protos.Protocol.Transaction.Contract;
 import org.tron.protos.Protocol.TransactionInfo;
 import org.tron.protos.contract.BalanceContract;
 
-
 @Slf4j(topic = "DB")
 @Component
 public class Manager {
@@ -187,7 +250,30 @@ public class Manager {
   private static final int SLEEP_TIME_OUT = 50;
   private static final int TX_ID_CACHE_SIZE = 100_000;
   private static final int SLEEP_FOR_WAIT_LOCK = 10;
+  private static final int PATH_STATE_REBUILD_PAGE_SIZE = 4096;
+  private static final int PATH_STATE_REBUILD_MARKET_ENTRY_LIMIT = 1_000_000;
+  @Getter
+  private ArchiveHistoryWriter archiveHistoryWriter;
+  @Getter
+  private StateArchiveRuntimeOwner stateArchiveRuntime;
+  @Getter
+  private PathStateHead pathStateSnapshotHead;
+  @Getter
+  private PathStateRuntimeAttachment pathStateRuntime;
+  @Getter
+  private CommonCheckpointRuntimeAttachment commonCheckpointRuntime;
+  private StateArchiveAppendFileRuntime stateArchiveAppendMaterializer;
+  private boolean stateArchiveServingLive;
+  /** Form ON (07 §3.1): any archive feature switch; fixed at init. */
+  private boolean archiveFeaturesEnabled;
+  private StateArchiveRuntimeOwner.ServingIndexFaultHook stateArchiveServingIndexFaultHook =
+      stage -> { };
+  private StateArchiveRuntimeOwner.ReadableStateFaultHook stateArchiveReadableStateFaultHook =
+      stage -> { };
   private static final int NO_BLOCK_WAITING_LOCK = 0;
+  private static final int AUTO_STOP_PREVIEW_COUNT = 3;
+  private static final DateTimeFormatter AUTO_STOP_TIME_FORMAT = DateTimeFormatter
+      .ofPattern("EEE yyyy-MM-dd HH:mm:ss 'UTC'", Locale.US).withZone(ZoneOffset.UTC);
   private final int shieldedTransInPendingMaxCounts =
       Args.getInstance().getShieldedTransInPendingMaxCounts();
   @Getter
@@ -253,11 +339,12 @@ public class Manager {
   @Getter
   private BlockingQueue<TriggerCapsule> triggerCapsuleQueue;
   // log filter
-  private boolean isRunFilterProcessThread = true;
-  private BlockingQueue<FilterTriggerCapsule> filterCapsuleQueue;
+  @Autowired
+  private FilterCapsuleQueue filterCapsuleQueue;
 
   @Getter
   private volatile long latestSolidityNumShutDown;
+  private long autoStopTime = -1;
   @Getter
   private long lastUsedSolidityNum = -1;
   @Getter
@@ -273,15 +360,9 @@ public class Manager {
   private static final String rePushEsName = "repush";
   private ExecutorService triggerEs;
   private static final String triggerEsName = "event-trigger";
-  private ExecutorService filterEs;
-  private static final String filterEsName = "filter";
 
   @Autowired
   private RewardViCalService rewardViCalService;
-
-  @Lazy
-  @Autowired
-  private TronJsonRpcImpl tronJsonRpcImpl;
 
   /**
    * Cycle thread to rePush Transactions
@@ -291,7 +372,12 @@ public class Manager {
         while (isRunRePushThread) {
           TransactionCapsule tx = null;
           try {
-            tx = getRePushTransactions().peek();
+            synchronized (this) {
+              tx = getRePushTransactions().peek();
+              if (tx != null) {
+                pushTransactionQueue.add(tx);
+              }
+            }
             if (tx != null) {
               this.rePush(tx);
             } else {
@@ -310,9 +396,12 @@ public class Manager {
               throw e;
             });
           } finally {
-            if (tx != null && getRePushTransactions().remove(tx)) {
-              Metrics.gaugeInc(MetricKeys.Gauge.MANAGER_QUEUE, -1,
-                  MetricLabels.Gauge.QUEUE_REPUSH);
+            if (tx != null) {
+              if (getRePushTransactions().remove(tx)) {
+                Metrics.gaugeInc(MetricKeys.Gauge.MANAGER_QUEUE, -1,
+                    MetricLabels.Gauge.QUEUE_REPUSH);
+              }
+              pushTransactionQueue.remove(tx);
             }
           }
         }
@@ -330,26 +419,6 @@ public class Manager {
             Thread.currentThread().interrupt();
           } catch (Throwable throwable) {
             logger.error("Unknown throwable happened in process capsule loop.", throwable);
-          }
-        }
-      };
-
-  private Runnable filterProcessLoop =
-      () -> {
-        while (isRunFilterProcessThread) {
-          try {
-            FilterTriggerCapsule filterCapsule = filterCapsuleQueue.poll(1, TimeUnit.SECONDS);
-            if (filterCapsule instanceof LogsFilterCapsule) {
-              tronJsonRpcImpl.handleLogsFilter((LogsFilterCapsule) filterCapsule);
-            } else if (filterCapsule instanceof BlockFilterCapsule) {
-              tronJsonRpcImpl.handleBLockFilter((BlockFilterCapsule) filterCapsule);
-            }
-          } catch (InterruptedException e) {
-            logger.error("FilterProcessLoop get InterruptedException, error is {}.",
-                    e.getMessage());
-            Thread.currentThread().interrupt();
-          } catch (Throwable throwable) {
-            logger.error("Unknown throwable happened in filterProcessLoop. ", throwable);
           }
         }
       };
@@ -476,17 +545,46 @@ public class Manager {
     ExecutorServiceManager.shutdownAndAwaitTermination(triggerEs, triggerEsName);
   }
 
-  public void stopFilterProcessThread() {
-    isRunFilterProcessThread = false;
-    ExecutorServiceManager.shutdownAndAwaitTermination(filterEs, filterEsName);
-  }
-
   public void stopValidateSignThread() {
     ExecutorServiceManager.shutdownAndAwaitTermination(validateSignService, "validate-sign");
   }
 
+  private ArchiveDiskRedLine archiveDiskRedLine;
+  private java.util.concurrent.ScheduledExecutorService archiveDiskMonitor;
+
+  private void initArchiveDiskRedLine(org.tron.core.config.args.Storage storage) {
+    java.nio.file.Path output = java.nio.file.Paths.get(Args.getInstance().getOutputDirectory());
+    archiveDiskRedLine = new ArchiveDiskRedLine(
+        java.util.Arrays.asList(output.resolve(storage.getDbDirectory()),
+            output.resolve(storage.getCommonCheckpointDirectory()),
+            output.resolve(storage.getPathStateRootDirectory()),
+            output.resolve(storage.getStateArchiveDirectory())),
+        ArchiveDiskRedLine::usableBytes,
+        () -> {
+          historicalQueryAdmission.stop();
+          org.tron.common.exit.ExitManager.logAndExit(new org.tron.core.exception.TronError(
+              "Archive disk redline: refusing new work and shutting down",
+              org.tron.core.exception.TronError.ErrCode.STATE_ARCHIVE_INIT));
+        });
+    archiveDiskRedLine.check();
+    ((SnapshotManager) revokingStore).setArchiveWriteAdmission(archiveDiskRedLine::check);
+    archiveDiskMonitor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(task -> {
+      Thread thread = new Thread(task, "archive-disk-redline");
+      thread.setDaemon(true);
+      return thread;
+    });
+    archiveDiskMonitor.scheduleWithFixedDelay(() -> {
+      try {
+        archiveDiskRedLine.check();
+      } catch (IllegalStateException failure) {
+        logger.error(failure.getMessage());
+      }
+    }, 30, 30, java.util.concurrent.TimeUnit.SECONDS);
+  }
+
   @PostConstruct
   public void init() {
+    org.tron.core.config.archive.ArchiveRocksDbPolicy.validate(Args.getInstance().getStorage());
     ChainBaseManager.init(chainBaseManager);
     Message.setDynamicPropertiesStore(this.getDynamicPropertiesStore());
     mortgageService
@@ -495,7 +593,32 @@ public class Manager {
     accountStateCallBack.setChainBaseManager(chainBaseManager);
     trieService.setChainBaseManager(chainBaseManager);
     revokingStore.disable();
+    // D3 / 07-B / 07-C: the P66 lane exists only in form ON (or once, recovery-only, for a legacy
+    // checkpoint that already contains account-asset redo); form OFF is the upstream path.
+    org.tron.core.config.args.Storage startupStorage = Args.getInstance().getStorage();
+    archiveFeaturesEnabled = startupStorage.isArchiveFeaturesEnabled();
+    if (archiveFeaturesEnabled) {
+      org.tron.common.setting.RocksDbThreadBudget.activate(
+          org.tron.common.setting.RocksDbSettings.getSettings().getCompactThreads(), 1,
+          org.tron.common.setting.RocksDbSettings.getSettings().getCompactThreads(), true);
+      initArchiveDiskRedLine(startupStorage);
+      NativeMemoryBudget.checkAtStartup(startupStorage, java.nio.file.Paths.get(
+          Args.getInstance().getOutputDirectory()));
+    }
+    P66LaneStartup.Mode p66LaneMode = P66LaneStartup.beforeLegacyCheck(revokingStore,
+        chainBaseManager.getAccountAssetStore(), archiveFeaturesEnabled);
     revokingStore.check();
+    boolean commonRecoveredEarly = startupStorage.isCommonCheckpointEnabled()
+        && java.nio.file.Files.isRegularFile(java.nio.file.Paths.get(
+            Args.getInstance().getOutputDirectory()).resolve(
+                startupStorage.getCommonCheckpointDirectory()).resolve("COMMON_BASELINE"));
+    if (commonRecoveredEarly) {
+      initCommonCheckpoint();
+    }
+    P66LaneStartup.afterLegacyCheck(p66LaneMode, revokingStore,
+        chainBaseManager.getAccountAssetStore(), startupStorage.isCommonCheckpointEnabled());
+    openStartupMaintenanceLayer(commonRecoveredEarly);
+    chainBaseManager.initLowestBlockNumOfReceiptStore();
     transactionCache.initCache();
     rewardViCalService.init();
     this.setProposalController(ProposalController.createInstance(this));
@@ -510,7 +633,6 @@ public class Manager {
       this.rePushTransactions = new LinkedBlockingQueue<>();
     }
     this.triggerCapsuleQueue = new LinkedBlockingQueue<>();
-    this.filterCapsuleQueue = new LinkedBlockingQueue<>();
     chainBaseManager.setMerkleContainer(getMerkleContainer());
     chainBaseManager.setMortgageService(mortgageService);
     this.initGenesis();
@@ -535,6 +657,7 @@ public class Manager {
     }
     getChainBaseManager().getForkController().init(this.chainBaseManager);
 
+    maintenanceWrites(true);
     if (Args.getInstance().isNeedToUpdateAsset() && needToUpdateAsset()) {
       new AssetUpdateHelper(chainBaseManager).doWork();
     }
@@ -561,9 +684,22 @@ public class Manager {
 
     //for test only
     chainBaseManager.getDynamicPropertiesStore().updateDynamicStoreByConfig();
+    if (startupStorage.isCommonCheckpointEnabled()) {
+      consensus.initGenesisSchedule();
+    }
+    maintenanceWrites(false);
 
     // init liteFullNode
     initLiteNode();
+
+    if (Args.getInstance().getStorage().isCommonCheckpointEnabled()) {
+      if (!commonRecoveredEarly) {
+        initCommonCheckpoint();
+      }
+    } else {
+      initStateArchive();
+      initPathStateRoot();
+    }
 
     long headNum = chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderNumber();
     logger.info("Current headNum is: {}.", headNum);
@@ -571,6 +707,9 @@ public class Manager {
     logger.info("Node type is: {}.", isLite ? "lite" : "full");
     if (isLite) {
       logger.info("Lite node lowestNum: {}", chainBaseManager.getLowestBlockNum());
+    }
+    if (revokingStore instanceof SnapshotManager) {
+      ((SnapshotManager) revokingStore).settleMaintenanceLayer();
     }
     revokingStore.enable();
     validateSignService = ExecutorServiceManager
@@ -584,12 +723,6 @@ public class Manager {
       ExecutorServiceManager.submit(triggerEs, triggerCapsuleProcessLoop);
     }
 
-    // start json rpc filter process
-    if (CommonParameter.getInstance().isJsonRpcFilterEnabled()) {
-      filterEs = ExecutorServiceManager.newSingleThreadExecutor(filterEsName);
-      ExecutorServiceManager.submit(filterEs, filterProcessLoop);
-    }
-
     //initStoreFactory
     prepareStoreFactory();
     //initActuatorCreator
@@ -598,12 +731,855 @@ public class Manager {
     // init auto-stop
     try {
       initAutoStop();
-    } catch (IllegalArgumentException e) {
-      logger.error("Auto-stop params error: {}", e.getMessage());
+    } catch (IllegalArgumentException | NoSuchElementException e) {
+      logger.error("Auto-stop params error: {}", e.toString());
       throw new TronError(e, TronError.ErrCode.AUTO_STOP_PARAMS);
     }
 
     maxFlushCount = CommonParameter.getInstance().getStorage().getMaxFlushCount();
+  }
+
+  private void initStateArchive() {
+    org.tron.core.config.args.Storage storage = Args.getInstance().getStorage();
+    Path archiveDirectory = Paths.get(Args.getInstance().getOutputDirectory(),
+        storage.getStateArchiveDirectory()).normalize();
+    Result admission = StateArchiveStartup.requireAdmitted(storage.isStateArchiveEnabled(),
+        archiveDirectory);
+    if (!storage.isStateArchiveEnabled()) {
+      return;
+    }
+    if (!(revokingStore instanceof SnapshotManager)) {
+      throw new IllegalStateException("State archive requires SnapshotManager");
+    }
+    try {
+      long headNumber = getDynamicPropertiesStore().getLatestBlockHeaderNumber();
+      BlockCapsule headBlock = chainBaseManager.getBlockByNum(headNumber);
+      BlockSnapshotMeta canonicalHead = BlockSnapshotMeta.forBlock(headNumber,
+          getDynamicPropertiesStore().getLatestBlockHeaderHash().getBytes(),
+          headBlock.getParentHash().getBytes(), headBlock.getTimeStamp());
+      StateArchiveStartup.Attachment attachment = StateArchiveStartup.attach(
+          (SnapshotManager) revokingStore, archiveDirectory, storage, getDynamicPropertiesStore(),
+          canonicalHead, admission, stateArchiveServingIndexFaultHook,
+          stateArchiveReadableStateFaultHook);
+      archiveHistoryWriter = attachment.getWriter();
+      stateArchiveRuntime = attachment.getRuntime();
+      ArchiveDbSizeMetrics.register(archiveDirectory.resolve("serving-index"),
+          configuredAuxiliaryEngine(storage.getStateArchiveServingIndexEngine(),
+              storage.getDbEngine()).name(), "serving-index");
+      BlockSnapshotMeta archiveHead = attachment.getRecoveredHead();
+      logger.info("State archive runtime attached: directory={}, head={}, actions={}, engine={}",
+          archiveDirectory, archiveHead.getBlockNumber(),
+          stateArchiveRuntime.getStartupRecoveryActionCount(),
+          configuredAuxiliaryEngine(storage.getStateArchiveServingIndexEngine(),
+              storage.getDbEngine()));
+    } catch (java.io.IOException | BadItemException | ItemNotFoundException
+        | RuntimeException failure) {
+      throw new IllegalStateException("Failed to recover State Archive startup", failure);
+    }
+  }
+
+  /** Installs the fresh-format three-authority runtime before block processing is enabled. */
+  private void initCommonCheckpoint() {
+    if (!(revokingStore instanceof SnapshotManager)) {
+      throw new IllegalStateException("Common checkpoint requires SnapshotManager");
+    }
+    org.tron.core.config.args.Storage storage = Args.getInstance().getStorage();
+    SnapshotManager snapshots = (SnapshotManager) revokingStore;
+    Path pathDirectory = Paths.get(Args.getInstance().getOutputDirectory(),
+        storage.getPathStateRootDirectory()).normalize();
+    Path archiveDirectory = Paths.get(Args.getInstance().getOutputDirectory(),
+        storage.getStateArchiveDirectory()).normalize();
+    Path checkpointDirectory = Paths.get(Args.getInstance().getOutputDirectory(),
+        storage.getCommonCheckpointDirectory()).normalize();
+    byte[] formatIdentity = CommonCheckpointFormat.identity();
+    org.tron.core.config.args.StorageConfig.StateArchiveAppendFileConfig appendConfig =
+        storage.getStateArchiveAppendFileSettings();
+    boolean appendEnabled = appendConfig != null && appendConfig.isEnabled();
+    Path appendDirectory = archiveDirectory.resolve("history").resolve("v5");
+    PathStatePhysicalOverlayHead pathOwner = null;
+    CommonCheckpointRuntimeAttachment attachment = null;
+    StateArchiveHotStore hotStore = null;
+    StateArchiveAppendFileRuntime appendMaterializer = null;
+    CommonCheckpointFile openedCheckpointFile = null;
+    try {
+      PathStateStoreManifest.Engine pathEngine = configuredAuxiliaryEngine(
+          storage.getPathStateRootEngine(), storage.getDbEngine());
+      PathStateStoreManifest.Engine servingIndexEngine = configuredAuxiliaryEngine(
+          storage.getStateArchiveServingIndexEngine(), storage.getDbEngine());
+      boolean pathExisted = Files.exists(pathDirectory, LinkOption.NOFOLLOW_LINKS);
+      boolean modeAdmitted = pathExisted
+          && PathStateCheckpointMaterializer.isCommonModeAdmitted(pathDirectory, formatIdentity);
+      CommonCheckpointBaselineFile baselineFile =
+          new CommonCheckpointBaselineFile(checkpointDirectory);
+      boolean baselineExists = Files.isRegularFile(
+          checkpointDirectory.resolve(CommonCheckpointBaselineFile.FILE_NAME),
+          LinkOption.NOFOLLOW_LINKS);
+      if (baselineExists && !Arrays.equals(baselineFile.load().getFormatIdentity(),
+          formatIdentity)) {
+        throw new IllegalStateException("Common checkpoint Snapshot semantics differ");
+      }
+      if (!baselineExists) {
+        requireEmptyOrMissing(archiveDirectory, "State Archive");
+        if (!pathExisted) {
+          requireEmptyOrMissing(checkpointDirectory, "common checkpoint");
+          baselineFile.beginBootstrap(formatIdentity);
+        } else if (!baselineFile.hasBootstrapIntent(formatIdentity)) {
+          requireEmptyOrMissing(checkpointDirectory, "common checkpoint");
+          if (!Files.isRegularFile(
+              pathDirectory.resolve(PathStateCheckpointMaterializer.CURRENT_FILE),
+              LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalStateException(
+                "Common checkpoint existing PathState requires one legacy CURRENT");
+          }
+        }
+      }
+      if (!pathExisted) {
+        rebuildPathStateRoot(snapshots, pathDirectory, pathEngine);
+      } else if (!modeAdmitted && !Files.isRegularFile(
+          pathDirectory.resolve(PathStateCheckpointMaterializer.CURRENT_FILE),
+          LinkOption.NOFOLLOW_LINKS)
+          && !Files.isRegularFile(pathDirectory.resolve(
+          PathStateCheckpointMaterializer.COMMON_BASELINE_HEAD_FILE),
+          LinkOption.NOFOLLOW_LINKS)) {
+        rebuildPathStateRoot(snapshots, pathDirectory, pathEngine);
+      }
+
+      PathStateLayerLimits limits = new PathStateLayerLimits(
+          storage.getPathStateRootReversibleLayerLimit(),
+          storage.getPathStateRootReversibleLayerBytes());
+      recoverPendingCommonCheckpoint(snapshots, checkpointDirectory, archiveDirectory,
+          pathDirectory, pathEngine, servingIndexEngine,
+          storage.getPathStateRootNodeCacheBytes(), formatIdentity, baselineFile, baselineExists,
+          modeAdmitted, appendEnabled, appendDirectory, appendConfig);
+      chainBaseManager.getAccountAssetStore().finishSnapshotRecovery(snapshots);
+      BlockSnapshotMeta canonical = currentCanonicalBlockMeta();
+      P66Phase phase = currentPathStatePhase();
+      if (modeAdmitted && Files.isRegularFile(
+          pathDirectory.resolve(PathStateCheckpointMaterializer.CURRENT_FILE),
+          LinkOption.NOFOLLOW_LINKS)) {
+        pathOwner = PathStatePhysicalOverlayHead.openCommonCheckpoint(pathDirectory, pathEngine,
+            limits, storage.getPathStateRootNodeCacheBytes(),
+            storage.getPathStateRootParticipantThreads(), storage.getPathStateRootBranchThreads(),
+            storage.getPathStateRootSecondLevelParallelThreshold(),
+            formatIdentity, canonical, phase);
+      } else {
+        pathOwner = modeAdmitted || Files.isRegularFile(pathDirectory.resolve(
+            PathStateCheckpointMaterializer.COMMON_BASELINE_HEAD_FILE),
+            LinkOption.NOFOLLOW_LINKS)
+            ? PathStatePhysicalOverlayHead.openCommonBaseline(pathDirectory, pathEngine, limits,
+                storage.getPathStateRootNodeCacheBytes(),
+                storage.getPathStateRootParticipantThreads(),
+                storage.getPathStateRootBranchThreads(),
+                storage.getPathStateRootSecondLevelParallelThreshold())
+            : PathStatePhysicalOverlayHead.open(pathDirectory, pathEngine, limits,
+                storage.getPathStateRootNodeCacheBytes(),
+                storage.getPathStateRootParticipantThreads(),
+                storage.getPathStateRootBranchThreads(),
+                storage.getPathStateRootSecondLevelParallelThreshold());
+      }
+      ArchiveDbSizeMetrics.register(pathDirectory, pathEngine.name(),
+          pathDirectory.getFileName().toString());
+
+      PathStateRootMetadata initialHead = pathOwner.getHead();
+      CommonCheckpointBaseline supplied = new CommonCheckpointBaseline(formatIdentity,
+          canonical, initialHead.getStateRoot());
+      CommonCheckpointBaseline baseline = baselineExists ? baselineFile.load()
+          : baselineFile.openOrCreate(supplied);
+      org.tron.core.db2.core.OutOfBlockWriteGuard.markCommonEstablished(checkpointDirectory);
+      if (!Arrays.equals(baseline.getFormatIdentity(), formatIdentity)) {
+        throw new IllegalStateException("Common checkpoint baseline format differs");
+      }
+      if (!modeAdmitted) {
+        if (!baseline.getHead().equals(canonical)
+            || !Arrays.equals(baseline.getStateRoot(), initialHead.getStateRoot())) {
+          throw new IllegalStateException(
+              "Common checkpoint baseline differs from fresh PathState head");
+        }
+        pathOwner.admitFreshCommonBaseline(baseline);
+        baselineFile.retireBootstrapIntent();
+      }
+
+      LatestStateGenerationAdapter latest =
+          LatestStateGenerationCoordinatorFactory.createAdapter(snapshots);
+      CommonCheckpointMaterializedStore materializedStore =
+          new CommonCheckpointMaterializedStore(checkpointDirectory);
+      PathStateCheckpointMaterializer pathMaterializer = pathOwner.checkpointMaterializer(
+          formatIdentity, baseline, materializedStore);
+      org.tron.core.config.args.StorageConfig.StateArchiveHotStoreConfig hotConfig =
+          storage.getStateArchiveHotStoreSettings();
+      boolean hotEnabled = hotConfig != null && hotConfig.isEnabled();
+      PathStateStoreManifest.Engine hotEngine = configuredAuxiliaryEngine(
+          hotConfig == null ? null : hotConfig.getEngine(), storage.getDbEngine());
+      PathStateStoreManifest.Engine archiveRuntimeEngine = hotEnabled
+          ? hotEngine : servingIndexEngine;
+      Path hotDirectory = archiveDirectory.resolve("hot");
+      if (hotEnabled && !Files.exists(hotDirectory, LinkOption.NOFOLLOW_LINKS)) {
+        requireEmptyOrMissing(archiveDirectory, "State Archive v2");
+        if (!baseline.getHead().equals(canonical)) {
+          throw new IllegalStateException(
+              "State Archive Hot DB requires a fresh common checkpoint baseline");
+        }
+      }
+      CommonCheckpointFile checkpointFile = CommonCheckpointFile.openDatabase(
+          checkpointDirectory, archiveRuntimeEngine);
+      openedCheckpointFile = checkpointFile;
+      StateArchiveHotCheckpointMaterializer hotMaterializer = null;
+      CommonCheckpointMaterializer archiveMaterializer;
+      if (appendEnabled) {
+        appendMaterializer = createAppendMaterializer(appendDirectory, formatIdentity,
+            archiveRuntimeEngine, baseline, appendConfig,
+            checkpointFile.latestCommitted());
+        archiveMaterializer = appendMaterializer;
+      } else if (hotEnabled) {
+        hotStore = StateArchiveHotStore.openOrCreate(hotDirectory, formatIdentity, hotEngine,
+            baseline.getHead().getBlockNumber(), baseline.getHead().getBlockHash(), hotConfig);
+        hotMaterializer = new StateArchiveHotCheckpointMaterializer(hotStore);
+        archiveMaterializer = hotMaterializer;
+      } else {
+        archiveMaterializer = new StateArchiveCheckpointMaterializer(archiveDirectory,
+            formatIdentity, baseline, servingIndexEngine, materializedStore);
+      }
+      CommonCheckpointRedoCoordinator coordinator = new CommonCheckpointRedoCoordinator(
+          checkpointFile,
+          new ChainbaseCheckpointMaterializer(checkpointDirectory, formatIdentity,
+              snapshots.getDbs(), baseline, materializedStore),
+          pathMaterializer, archiveMaterializer);
+      int durableBaseGenerations = storage.getCommonCheckpointDurableBaseGenerations();
+      coordinator.configureDurableBaseCadence(durableBaseGenerations > 0
+          ? durableBaseGenerations : StrictMathWrapper.max(1, storage.getMaxFlushCount()));
+      if (storage.isCommonCheckpointPerBatchSync()) {
+        coordinator.enablePerBatchConsolidation();
+      }
+      if (storage.isCommonCheckpointPeriodicSync()) {
+        coordinator.enablePeriodicConsolidation(storage.getCommonCheckpointSyncFlushCount(),
+            storage.getCommonCheckpointSyncEncodedBytes());
+      }
+      PathStatePhysicalOverlayHead admittedOwner = pathOwner;
+      StateArchiveHotCheckpointMaterializer admittedHotMaterializer = hotMaterializer;
+      StateArchiveHotStore admittedHotStore = hotStore;
+      StateArchiveAppendFileRuntime admittedAppendMaterializer = appendMaterializer;
+      attachment = CommonCheckpointRuntimeAttachment.open(true,
+          () -> {
+            CommonCheckpointRuntimeOwner owner = new CommonCheckpointRuntimeOwner(coordinator);
+            if (admittedAppendMaterializer != null) {
+              return new CommonCheckpointRuntime(owner, snapshots.getDbs(), appendDirectory,
+                  formatIdentity, archiveRuntimeEngine, latest,
+                  admittedOwner::prepareCommonCheckpointRebase, admittedAppendMaterializer);
+            }
+            if (admittedHotMaterializer == null) {
+              return new CommonCheckpointRuntime(owner, snapshots.getDbs(), archiveDirectory,
+                  formatIdentity, archiveRuntimeEngine, latest,
+                  admittedOwner::prepareCommonCheckpointRebase, materializedStore);
+            }
+            CommonCheckpointRecoveryStateAdapter recoveryState =
+                new CommonCheckpointRecoveryStateAdapter(getDynamicPropertiesStore(),
+                    chainBaseManager);
+            CommonCheckpointHotRecovery recovery = new CommonCheckpointHotRecovery(checkpointFile,
+                recoveryState, recoveryState, admittedHotMaterializer::reconcilePreparedTail);
+            return new CommonCheckpointRuntime(owner, snapshots.getDbs(), archiveDirectory,
+                formatIdentity, archiveRuntimeEngine, latest,
+                admittedOwner::prepareCommonCheckpointRebase, admittedHotMaterializer, recovery);
+          });
+
+      canonical = currentCanonicalBlockMeta();
+      if (Files.isRegularFile(pathDirectory.resolve(PathStateCheckpointMaterializer.CURRENT_FILE),
+          LinkOption.NOFOLLOW_LINKS)
+          && (initialHead.getBlockNumber() != canonical.getBlockNumber()
+          || !Arrays.equals(initialHead.getBlockHash(), canonical.getBlockHash()))) {
+        admittedOwner.synchronizePublishedCheckpoint(formatIdentity, canonical,
+            currentPathStatePhase());
+      }
+      if (Files.isRegularFile(pathDirectory.resolve(PathStateCheckpointMaterializer.CURRENT_FILE),
+          LinkOption.NOFOLLOW_LINKS)) {
+        if (admittedAppendMaterializer != null) {
+          requireAppendCommonPublishedAuthorities(checkpointDirectory, pathDirectory,
+              formatIdentity, admittedAppendMaterializer);
+        } else if (admittedHotStore == null) {
+          requireCommonPublishedAuthorities(checkpointDirectory, archiveDirectory, pathDirectory,
+              formatIdentity, servingIndexEngine, materializedStore);
+        } else {
+          requireHotCommonPublishedAuthorities(checkpointDirectory, pathDirectory,
+              formatIdentity, admittedHotStore);
+        }
+      }
+      PathStateRootMetadata recovered = admittedOwner.getHead();
+      if (recovered.getBlockNumber() != canonical.getBlockNumber()
+          || !Arrays.equals(recovered.getBlockHash(), canonical.getBlockHash())) {
+        throw new IllegalStateException(
+            "Common checkpoint PathState head differs from recovered Chainbase head");
+      }
+
+      snapshots.installCommonCheckpointArchiveCollector(
+          StateArchiveCheckpointStartup.collector(snapshots));
+      pathStateSnapshotHead = admittedOwner;
+      attachPathStateBlockFinalRuntime();
+      snapshots.attachCommonCheckpointRuntime(attachment);
+      commonCheckpointRuntime = attachment;
+      stateArchiveAppendMaterializer = admittedAppendMaterializer;
+      if (admittedAppendMaterializer != null) {
+        attachment.startServingMonitor(() -> System.currentTimeMillis()
+            - chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderTimestamp()
+            < 60_000);
+      }
+      if (admittedAppendMaterializer != null
+          && appendConfig.isTestOnlyForceServingHandoff()) {
+        logger.warn("TEST-ONLY State Archive serving handoff forced at the recovered local "
+            + "Common boundary; historical results during catch-up are not reliable");
+        updateStateArchiveServingMode(false);
+      }
+      pathOwner = null;
+      attachment = null;
+      hotStore = null;
+      appendMaterializer = null;
+      logger.info("Common checkpoint runtime attached: checkpoint={}, archive={}, path={}, "
+              + "head={}, format={}, pathEngine={}, archiveEngine={}", checkpointDirectory,
+          archiveDirectory, pathDirectory, canonical.getBlockNumber(), CommonCheckpointFormat.ID,
+          pathEngine, archiveRuntimeEngine);
+    } catch (java.io.IOException | BadItemException | ItemNotFoundException
+        | RuntimeException failure) {
+      if (pathStateRuntime != null) {
+        try {
+          snapshots.detachPathStateRuntime(pathStateRuntime);
+          pathStateRuntime.close();
+        } catch (java.io.IOException | RuntimeException closeFailure) {
+          failure.addSuppressed(closeFailure);
+        } finally {
+          pathStateRuntime = null;
+        }
+      }
+      pathStateSnapshotHead = null;
+      try {
+        snapshots.clearCommonCheckpointArchiveCollector();
+      } catch (RuntimeException cleanupFailure) {
+        failure.addSuppressed(cleanupFailure);
+      }
+      if (attachment != null) {
+        attachment.close();
+        hotStore = null;
+        appendMaterializer = null;
+      }
+      if (hotStore != null) {
+        try {
+          hotStore.close();
+        } catch (java.io.IOException closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      if (appendMaterializer != null) {
+        try {
+          appendMaterializer.close();
+        } catch (java.io.IOException closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      if (pathOwner != null) {
+        try {
+          pathOwner.close();
+        } catch (java.io.IOException closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      if (openedCheckpointFile != null) {
+        try {
+          openedCheckpointFile.close();
+        } catch (java.io.IOException closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      throw new IllegalStateException("Failed to recover common checkpoint startup", failure);
+    }
+  }
+
+  private void openStartupMaintenanceLayer(boolean recovered) {
+    DynamicPropertiesStore properties = getDynamicPropertiesStore();
+    if (recovered) {
+      ((SnapshotManager) revokingStore).openMaintenanceLayer();
+      maintenanceWrites(true);
+    }
+    try {
+      properties.applyDeferredConstructorDefaults();
+    } finally {
+      maintenanceWrites(false);
+    }
+  }
+
+  private void maintenanceWrites(boolean open) {
+    if (revokingStore instanceof SnapshotManager) {
+      SnapshotManager snapshots = (SnapshotManager) revokingStore;
+      if (open) {
+        snapshots.beginMaintenanceWrites();
+      } else {
+        snapshots.endMaintenanceWrites();
+      }
+    }
+  }
+
+  private void recoverPendingCommonCheckpoint(SnapshotManager snapshots,
+      Path checkpointDirectory, Path archiveDirectory, Path pathDirectory,
+      PathStateStoreManifest.Engine pathEngine,
+      PathStateStoreManifest.Engine archiveEngine, long residentNodeCacheBytes,
+      byte[] formatIdentity, CommonCheckpointBaselineFile baselineFile, boolean baselineExists,
+      boolean modeAdmitted, boolean appendEnabled, Path appendDirectory,
+      org.tron.core.config.args.StorageConfig.StateArchiveAppendFileConfig appendConfig)
+      throws java.io.IOException {
+    if (!Files.exists(checkpointDirectory.resolve("COMMON_CHECKPOINT"), LinkOption.NOFOLLOW_LINKS)
+        && !Files.exists(checkpointDirectory.resolve("redo"), LinkOption.NOFOLLOW_LINKS)) {
+      return;
+    }
+    try (CommonCheckpointFile checkpointFile = CommonCheckpointFile.openDatabase(
+        checkpointDirectory, archiveEngine)) {
+      if (!checkpointFile.isPresent() && checkpointFile.retained().isEmpty()) {
+        return;
+      }
+      if (!baselineExists || !modeAdmitted) {
+        throw new java.io.IOException(
+            "Common checkpoint WAL requires an admitted PathState baseline");
+      }
+      CommonCheckpointBaseline baseline = baselineFile.load();
+      CommonCheckpointMaterializedStore materializedStore =
+          new CommonCheckpointMaterializedStore(checkpointDirectory);
+      CommonCheckpointMaterializer archiveRecovery = appendEnabled
+          ? createAppendMaterializer(appendDirectory, formatIdentity, archiveEngine, baseline,
+              appendConfig, checkpointFile.latestCommitted())
+          : new StateArchiveCheckpointMaterializer(archiveDirectory, formatIdentity, baseline,
+              archiveEngine, materializedStore);
+      try (PathStateCheckpointMaterializer.RecoverySession pathRecovery =
+          PathStateCheckpointMaterializer.openRecovery(pathDirectory, pathEngine,
+              residentNodeCacheBytes, formatIdentity, baseline, materializedStore);
+          CommonCheckpointMaterializer admittedArchive = archiveRecovery;
+          CommonCheckpointRedoCoordinator coordinator = new CommonCheckpointRedoCoordinator(
+              checkpointFile,
+              new ChainbaseCheckpointMaterializer(checkpointDirectory, formatIdentity,
+                  snapshots.getDbs(), baseline, materializedStore),
+              pathRecovery.getMaterializer(),
+              admittedArchive)) {
+        if (Args.getInstance().getStorage().isCommonCheckpointPerBatchSync()) {
+          coordinator.enablePerBatchConsolidation();
+        }
+        if (Args.getInstance().getStorage().isCommonCheckpointPeriodicSync()) {
+          coordinator.enablePeriodicConsolidation(
+              Args.getInstance().getStorage().getCommonCheckpointSyncFlushCount(),
+              Args.getInstance().getStorage().getCommonCheckpointSyncEncodedBytes());
+        }
+        CommonCheckpointRedoCoordinator.RecoveryAction action = coordinator.recover();
+        logger.info("Common checkpoint startup redo completed before PathState open: action={}",
+            action);
+      }
+    }
+  }
+
+  private StateArchiveAppendFileRuntime createAppendMaterializer(Path appendDirectory,
+      byte[] formatIdentity, PathStateStoreManifest.Engine archiveEngine,
+      CommonCheckpointBaseline baseline,
+      org.tron.core.config.args.StorageConfig.StateArchiveAppendFileConfig appendConfig,
+      CommonCheckpointPayload recoveryPayload)
+      throws java.io.IOException {
+    return StateArchiveCheckpointStartup.createAppendMaterializer(appendDirectory, formatIdentity,
+        archiveEngine, baseline, appendConfig, recoveryPayload, getDynamicPropertiesStore(),
+        chainBaseManager);
+  }
+
+  private BlockSnapshotMeta currentCanonicalBlockMeta()
+      throws BadItemException, ItemNotFoundException {
+    long number = getDynamicPropertiesStore().getLatestBlockHeaderNumber();
+    BlockCapsule block = chainBaseManager.getBlockByNum(number);
+    return BlockSnapshotMeta.forBlock(number,
+        getDynamicPropertiesStore().getLatestBlockHeaderHash().getBytes(),
+        block.getParentHash().getBytes(), block.getTimeStamp());
+  }
+
+  private P66Phase currentPathStatePhase() {
+    long value = getDynamicPropertiesStore().getAllowAccountAssetOptimizationFromRoot();
+    if (value != 0L && value != 1L) {
+      throw new IllegalStateException("Common checkpoint P66 phase is invalid");
+    }
+    return value == 0L ? P66Phase.P66_OFF : P66Phase.P66_ON;
+  }
+
+  private static void requireCommonPublishedAuthorities(Path checkpointDirectory,
+      Path archiveDirectory, Path pathDirectory, byte[] formatIdentity,
+      PathStateStoreManifest.Engine engine,
+      CommonCheckpointMaterializedStore materializedStore) throws java.io.IOException {
+    ChainbaseCheckpointMaterializer.PublishedHead chain =
+        ChainbaseCheckpointMaterializer.loadPublishedHead(checkpointDirectory, formatIdentity);
+    PathStateCheckpointMaterializer.PublishedHead path =
+        PathStateCheckpointMaterializer.loadPublishedHead(pathDirectory, formatIdentity);
+    CommonCheckpointTarget archive =
+        StateArchiveCheckpointMaterializer.loadPublishedTarget(archiveDirectory, formatIdentity,
+            engine, materializedStore);
+    BlockSnapshotMeta last = archive.getLastBlock();
+    if (chain.getEpoch() != last.getEpoch() || path.getEpoch() != last.getEpoch()
+        || chain.getBlockNumber() != last.getBlockNumber()
+        || path.getBlockNumber() != last.getBlockNumber()
+        || !Arrays.equals(chain.getBlockHash(), last.getBlockHash())
+        || !Arrays.equals(path.getBlockHash(), last.getBlockHash())
+        || !Arrays.equals(chain.getPayloadDigest(), archive.getPayloadDigest())
+        || !Arrays.equals(path.getPayloadDigest(), archive.getPayloadDigest())
+        || !Arrays.equals(chain.getStateRoot(), archive.getStateRoot())
+        || !Arrays.equals(path.getStateRoot(), archive.getStateRoot())) {
+      throw new java.io.IOException("Common checkpoint published authorities differ");
+    }
+  }
+
+  private static void requireHotCommonPublishedAuthorities(Path checkpointDirectory,
+      Path pathDirectory, byte[] formatIdentity, StateArchiveHotStore hotStore)
+      throws java.io.IOException {
+    ChainbaseCheckpointMaterializer.PublishedHead chain =
+        ChainbaseCheckpointMaterializer.loadPublishedHead(checkpointDirectory, formatIdentity);
+    PathStateCheckpointMaterializer.PublishedHead path =
+        PathStateCheckpointMaterializer.loadPublishedHead(pathDirectory, formatIdentity);
+    Optional<byte[]> hotTarget = hotStore.getPublishedTargetDigest();
+    if (!hotTarget.isPresent()
+        || chain.getEpoch() != path.getEpoch()
+        || chain.getBlockNumber() != path.getBlockNumber()
+        || chain.getBlockNumber() != hotStore.getCommittedHead()
+        || !Arrays.equals(chain.getBlockHash(), path.getBlockHash())
+        || !Arrays.equals(chain.getBlockHash(), hotStore.getCommittedHeadHash())
+        || !Arrays.equals(chain.getPayloadDigest(), path.getPayloadDigest())
+        || !Arrays.equals(chain.getPayloadDigest(), hotTarget.get())
+        || !Arrays.equals(chain.getStateRoot(), path.getStateRoot())) {
+      throw new java.io.IOException("Hot common checkpoint published authorities differ");
+    }
+  }
+
+  private static void requireAppendCommonPublishedAuthorities(Path checkpointDirectory,
+      Path pathDirectory, byte[] formatIdentity,
+      StateArchiveAppendFileRuntime materializer) throws java.io.IOException {
+    ChainbaseCheckpointMaterializer.PublishedHead chain =
+        ChainbaseCheckpointMaterializer.loadPublishedHead(checkpointDirectory, formatIdentity);
+    PathStateCheckpointMaterializer.PublishedHead path =
+        PathStateCheckpointMaterializer.loadPublishedHead(pathDirectory, formatIdentity);
+    CommonCheckpointTarget archive = materializer
+        .loadPublishedTargetIfPresent().orElseThrow(() ->
+            new java.io.IOException("Append-file Archive readable target is missing"));
+    BlockSnapshotMeta last = archive.getLastBlock();
+    if (chain.getEpoch() != last.getEpoch() || path.getEpoch() != last.getEpoch()
+        || chain.getBlockNumber() != last.getBlockNumber()
+        || path.getBlockNumber() != last.getBlockNumber()
+        || !Arrays.equals(chain.getBlockHash(), last.getBlockHash())
+        || !Arrays.equals(path.getBlockHash(), last.getBlockHash())
+        || !Arrays.equals(chain.getPayloadDigest(), archive.getPayloadDigest())
+        || !Arrays.equals(path.getPayloadDigest(), archive.getPayloadDigest())
+        || !Arrays.equals(chain.getStateRoot(), archive.getStateRoot())
+        || !Arrays.equals(path.getStateRoot(), archive.getStateRoot())) {
+      throw new java.io.IOException("Append-file common checkpoint authorities differ");
+    }
+  }
+
+  private static void requireEmptyOrMissing(Path directory, String label)
+      throws java.io.IOException {
+    if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
+      return;
+    }
+    if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
+      throw new java.io.IOException(label + " path is not a directory");
+    }
+    try (java.util.stream.Stream<Path> entries = Files.list(directory)) {
+      if (entries.findAny().isPresent()) {
+        throw new java.io.IOException(label + " fresh directory is not empty");
+      }
+    }
+  }
+
+  private static PathStateStoreManifest.Engine configuredAuxiliaryEngine(String configured,
+      String fallback) {
+    String selected = configured == null ? fallback : configured;
+    if (selected == null) {
+      return PathStateStoreManifest.Engine.ROCKSDB;
+    }
+    try {
+      return PathStateStoreManifest.Engine.valueOf(selected.trim().toUpperCase(Locale.ROOT));
+    } catch (IllegalArgumentException failure) {
+      throw new IllegalStateException("Unsupported auxiliary database engine: " + selected,
+          failure);
+    }
+  }
+
+  private void initPathStateRoot() {
+    org.tron.core.config.args.Storage storage = Args.getInstance().getStorage();
+    if (!storage.isPathStateRootEnabled()) {
+      try {
+        PathStatePhysicalRuntimeAdmission.inspect(false, null, null);
+      } catch (java.io.IOException impossible) {
+        throw new IllegalStateException("Disabled path-state admission failed", impossible);
+      }
+      return;
+    }
+    Path directory = Paths.get(Args.getInstance().getOutputDirectory(),
+        storage.getPathStateRootDirectory()).normalize();
+    PathStateHead recovered = null;
+    try {
+      PathStateStoreManifest.Engine engine = configuredAuxiliaryEngine(
+          storage.getPathStateRootEngine(), storage.getDbEngine());
+      PathStatePhysicalRuntimeAdmission.Result admission =
+          PathStatePhysicalRuntimeAdmission.inspect(true, directory, engine);
+      if (admission.getStatus()
+          == PathStatePhysicalRuntimeAdmission.Status.REBUILD_REQUIRED) {
+        if (!(revokingStore instanceof SnapshotManager)) {
+          throw new IllegalStateException("Path-state rebuild requires SnapshotManager");
+        }
+        rebuildPathStateRoot((SnapshotManager) revokingStore, directory, engine);
+        admission = PathStatePhysicalRuntimeAdmission.inspect(true, directory, engine);
+      }
+      if (admission.getStatus()
+          != PathStatePhysicalRuntimeAdmission.Status.CURRENT_CANDIDATE) {
+        throw new IllegalStateException(
+            "Path-state startup requires a completed admitted rebuild");
+      }
+      PathStateLayerLimits limits = new PathStateLayerLimits(
+          storage.getPathStateRootReversibleLayerLimit(),
+          storage.getPathStateRootReversibleLayerBytes());
+      recovered = storage.isPathStateRootVolatileSnapshotBenchmark()
+          ? PathStatePhysicalOverlayHead.open(directory, engine, limits,
+              storage.getPathStateRootNodeCacheBytes(),
+              storage.getPathStateRootParticipantThreads(),
+              storage.getPathStateRootBranchThreads(),
+              storage.getPathStateRootSecondLevelParallelThreshold())
+          : PathStatePhysicalSnapshotHead.open(directory, engine, limits);
+      PathStateRootMetadata recoveredHead = recovered.getHead();
+      if (recoveredHead.getBlockNumber()
+          != getDynamicPropertiesStore().getLatestBlockHeaderNumber()
+          || !Arrays.equals(recoveredHead.getBlockHash(),
+          getDynamicPropertiesStore().getLatestBlockHeaderHash().getBytes())) {
+        throw new IllegalStateException(
+            "Path-state CURRENT differs from the persisted Chainbase head");
+      }
+      pathStateSnapshotHead = recovered;
+      ArchiveDbSizeMetrics.register(directory, engine.name(),
+          directory.getFileName().toString());
+      attachPathStateBlockFinalRuntime();
+      logger.info("Path-state current root attached: directory={}, head={}, engine={}, "
+              + "volatileSnapshotBenchmark={}, asyncPrepareBenchmark={}, nodeCacheBytes={}, "
+              + "participantThreads={}, branchThreads={}",
+          directory,
+          recoveredHead.getBlockNumber(), engine,
+          storage.isPathStateRootVolatileSnapshotBenchmark(),
+          storage.isPathStateRootAsyncPrepareBenchmark(),
+          storage.getPathStateRootNodeCacheBytes(), storage.getPathStateRootParticipantThreads(),
+          storage.getPathStateRootBranchThreads());
+      recovered = null;
+    } catch (java.io.IOException | RuntimeException failure) {
+      pathStateSnapshotHead = null;
+      if (recovered != null) {
+        try {
+          recovered.close();
+        } catch (java.io.IOException closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+      }
+      throw new IllegalStateException("Failed to recover path-state startup", failure);
+    }
+  }
+
+  private void attachPathStateBlockFinalRuntime() throws java.io.IOException {
+    if (!(revokingStore instanceof SnapshotManager)) {
+      throw new IllegalStateException("Path-state block-final capture requires SnapshotManager");
+    }
+    AccountAssetStore accountAssetStore = chainBaseManager.getAccountAssetStore();
+    if (accountAssetStore == null) {
+      throw new IllegalStateException(
+          "Path-state block-final capture requires account-asset Store");
+    }
+    org.tron.core.db2.stateroot.commitment.PathStateTransitionCollector collector =
+        new org.tron.core.db2.archive.history.write.PhysicalSnapshotPathStateCollector();
+    org.tron.core.config.args.Storage storage = Args.getInstance().getStorage();
+    PathStateRuntimeAttachment attachment = storage.isCommonCheckpointEnabled()
+        ? PathStateRuntimeAttachment.commonCheckpoint(collector, pathStateSnapshotHead)
+        : storage.isPathStateRootAsyncPrepareBenchmark()
+        ? PathStateRuntimeAttachment.deferred(collector, this::advancePathStateRoot,
+            this::flushPathStateBaseThrough,
+            transition -> pathStateSnapshotHead.preview(transition),
+            (meta, transition) -> pathStateSnapshotHead.prepareSnapshotDelta(meta, transition))
+        : new PathStateRuntimeAttachment(collector, this::advancePathStateRoot,
+            this::flushPathStateBaseThrough,
+            transition -> pathStateSnapshotHead.preview(transition),
+            (meta, transition) -> pathStateSnapshotHead.prepareSnapshotDelta(meta, transition));
+    attachment.synchronizeReadyHead(pathStateSnapshotHead.getHead());
+    ((SnapshotManager) revokingStore).attachPathStateRuntime(attachment);
+    pathStateRuntime = attachment;
+  }
+
+  private void advancePathStateRoot(PathStateBlockTransition transition)
+      throws java.io.IOException {
+    PathStateHead owner = pathStateSnapshotHead;
+    if (owner == null) {
+      throw new java.io.IOException("Path-state snapshot owner is unavailable");
+    }
+    owner.advance(transition);
+  }
+
+  private void flushPathStateBaseThrough(long blockNumber, byte[] blockHash)
+      throws java.io.IOException {
+    PathStateHead owner = pathStateSnapshotHead;
+    if (owner == null) {
+      throw new java.io.IOException("Path-state snapshot owner is unavailable");
+    }
+    owner.flushBaseThrough(blockNumber, blockHash);
+  }
+
+  private void rebuildPathStateRoot(SnapshotManager snapshotManager, Path directory,
+      PathStateStoreManifest.Engine engine) throws java.io.IOException {
+    boolean accountAssetRegistered = snapshotManager.getDbs().stream()
+        .anyMatch(database -> "account-asset".equals(database.getDbName()));
+    if (!accountAssetRegistered) {
+      throw new java.io.IOException(
+          "Path-state rebuild requires the AccountAsset Snapshot participant");
+    }
+    try (PathStateNativeSnapshotSource source = PathStateNativeSnapshotSource.acquire(
+        snapshotManager, java.util.Collections.emptyMap(), this::readPathStateSnapshotIdentity,
+        PATH_STATE_REBUILD_PAGE_SIZE, PATH_STATE_REBUILD_MARKET_ENTRY_LIMIT)) {
+      SnapshotIdentity identity = source.identity();
+      PathStateRootMetadata metadata;
+      try (PathStatePhysicalStoreSet stores = PathStatePhysicalStoreSet.open(directory,
+          new PathStateCanonicalizer().participantScope(), engine)) {
+        PathStateRoot rebuilt = stores.ingestAndBuild(source);
+        metadata = PathStateRootMetadata.base(identity.getBlockNumber(), identity.getBlockHash(),
+            identity.getParentHash(), identity.getTimestamp(), identity.getPhase(),
+            stores.getFormatDigest(), rebuilt.rootHash(), source.sourceIdentityDigest());
+        stores.publishCurrent(metadata);
+      }
+      logger.info("Path-state initial root rebuilt: directory={}, head={}, entries={}",
+          directory, metadata.getBlockNumber(), "exact-27");
+    }
+  }
+
+  private SnapshotIdentity readPathStateSnapshotIdentity() throws java.io.IOException {
+    DynamicPropertiesStore dynamic = getDynamicPropertiesStore();
+    long blockNumber = dynamic.getLatestBlockHeaderNumber();
+    try {
+      BlockCapsule block = chainBaseManager.getBlockByNum(blockNumber);
+      byte[] blockHash = dynamic.getLatestBlockHeaderHash().getBytes();
+      long timestamp = dynamic.getLatestBlockHeaderTimestamp();
+      if (block.getNum() != blockNumber
+          || !Arrays.equals(block.getBlockId().getBytes(), blockHash)
+          || block.getTimeStamp() != timestamp) {
+        throw new java.io.IOException(
+            "Path-state rebuild block differs from persisted Chainbase head");
+      }
+      long allowAssetOptimization = dynamic.getAllowAccountAssetOptimizationFromRoot();
+      if (allowAssetOptimization != 0 && allowAssetOptimization != 1) {
+        throw new java.io.IOException("Path-state rebuild P66 phase is invalid");
+      }
+      P66Phase phase = allowAssetOptimization == 0 ? P66Phase.P66_OFF : P66Phase.P66_ON;
+      return new SnapshotIdentity(blockNumber, blockHash, block.getParentHash().getBytes(),
+          timestamp, phase);
+    } catch (BadItemException | ItemNotFoundException failure) {
+      throw new java.io.IOException("Path-state rebuild cannot resolve canonical head", failure);
+    }
+  }
+
+  public HistoricalAccountBalanceReader.Result getArchiveAccountBalance(long blockNumber,
+      byte[] address) throws ItemNotFoundException, BadItemException {
+    CommonCheckpointRuntimeAttachment common = commonCheckpointRuntime;
+    if (common != null) {
+      try (StateArchiveCheckpointReadSnapshot snapshot = common.pinPoint(blockNumber)) {
+        return HistoricalAccountBalanceReader.read(snapshot, address);
+      } catch (java.io.IOException failure) {
+        throw new org.tron.core.db2.archive.ArchivePersistenceException(
+            "Failed to read common-checkpoint historical account snapshot", failure);
+      }
+    }
+    StateArchiveRuntimeOwner runtime = stateArchiveRuntime;
+    if (runtime == null) {
+      throw new IllegalStateException("Experimental state archive is disabled");
+    }
+    try (org.tron.core.db2.archive.query.ArchiveRuntimeQueryGate.Lease lease =
+        runtime.pinHistoricalState(blockNumber)) {
+      return HistoricalAccountBalanceReader.read(lease.getSnapshot(), address);
+    } catch (java.io.IOException failure) {
+      throw new org.tron.core.db2.archive.ArchivePersistenceException(
+          "Failed to read request-owned historical account snapshot", failure);
+    }
+  }
+
+  public boolean isArchiveHistoricalQueryEnabled() {
+    return stateArchiveRuntime != null || commonCheckpointRuntime != null;
+  }
+
+  private final HistoricalQueryAdmission historicalQueryAdmission = new HistoricalQueryAdmission();
+
+  /** Opens one canonical request-owned exact-27 historical query view. */
+  public HistoricalQuerySession openArchiveHistoricalQuery(long blockNumber,
+      byte[] expectedBlockHash) throws ItemNotFoundException, BadItemException {
+    return StateArchiveQuerySessions.open(blockNumber, expectedBlockHash, historicalQueryAdmission,
+        chainBaseManager, () -> stateArchiveRuntime, () -> commonCheckpointRuntime);
+  }
+
+  /** Measures the current experimental exact-only serving index at its readable fixed point. */
+  public StateArchiveRuntimeOwner.ServingIndexInspection inspectArchiveServingIndex() {
+    StateArchiveRuntimeOwner runtime = stateArchiveRuntime;
+    if (runtime == null) {
+      throw new IllegalStateException("Experimental state archive is disabled");
+    }
+    try {
+      return runtime.inspectServingIndex();
+    } catch (java.io.IOException failure) {
+      throw new org.tron.core.db2.archive.ArchivePersistenceException(
+          "Failed to inspect State Archive serving index", failure);
+    }
+  }
+
+  /** Resolves one P66-aware historical TRC10 balance from a single request generation. */
+  public HistoricalAccountAssetBalanceResolver.Result getArchiveAccountAssetBalance(
+      long blockNumber, byte[] address, String tokenId) {
+    try (ArchivePointSnapshot snapshot = pinArchivePoint(blockNumber)) {
+      return new HistoricalAccountAssetBalanceResolver().resolve(snapshot, address, tokenId);
+    } catch (java.io.IOException failure) {
+      throw new org.tron.core.db2.archive.ArchivePersistenceException(
+          "Failed to resolve request-owned historical AccountAsset snapshot", failure);
+    }
+  }
+
+  /** Resolves one bounded P66-aware historical TRC10 balance prefix per request generation. */
+  public HistoricalAccountAssetPrefixResolver.Result getArchiveAccountAssets(
+      long blockNumber, byte[] address, HistoricalAccountAssetPrefixResolver.Limits limits) {
+    StateArchiveRuntimeOwner runtime = stateArchiveRuntime;
+    if (commonCheckpointRuntime != null) {
+      throw new UnsupportedOperationException(
+          "Common-checkpoint Archive supports exact point reads only");
+    }
+    if (runtime == null) {
+      throw new IllegalStateException("Experimental state archive is disabled");
+    }
+    try (org.tron.core.db2.archive.query.ArchiveRuntimeQueryGate.Lease lease =
+        runtime.pinHistoricalState(blockNumber)) {
+      return new HistoricalAccountAssetPrefixResolver().resolve(
+          lease.getSnapshot(), address, limits);
+    } catch (java.io.IOException failure) {
+      throw new org.tron.core.db2.archive.ArchivePersistenceException(
+          "Failed to resolve request-owned historical AccountAsset prefix", failure);
+    }
+  }
+
+  /** Reads one physical key from an exact versioned State Store at a historical block. */
+  public OldValue getArchiveStateValue(long blockNumber, String dbName, byte[] physicalRawKey) {
+    if (!ArchiveStoreScope.isStateDatabase(dbName)) {
+      throw new IllegalArgumentException("Not a versioned archive state database: " + dbName);
+    }
+    Objects.requireNonNull(physicalRawKey, "physicalRawKey");
+    try (ArchivePointSnapshot snapshot = pinArchivePoint(blockNumber)) {
+      return snapshot.get(dbName, physicalRawKey);
+    } catch (java.io.IOException failure) {
+      throw new org.tron.core.db2.archive.ArchivePersistenceException(
+          "Failed to read request-owned historical State Store snapshot", failure);
+    }
+  }
+
+  /** Tests one physical key without opening range or cross-Store iteration semantics. */
+  public boolean hasArchiveStateValue(long blockNumber, String dbName, byte[] physicalRawKey) {
+    return getArchiveStateValue(blockNumber, dbName, physicalRawKey).isPresent();
+  }
+
+  private ArchivePointSnapshot pinArchivePoint(long blockNumber) throws java.io.IOException {
+    CommonCheckpointRuntimeAttachment common = commonCheckpointRuntime;
+    if (common != null) {
+      return common.pinPoint(blockNumber);
+    }
+    StateArchiveRuntimeOwner legacy = stateArchiveRuntime;
+    if (legacy == null) {
+      throw new IllegalStateException("Experimental state archive is disabled");
+    }
+    return legacy.pinHistoricalState(blockNumber);
   }
 
   /**
@@ -747,9 +1723,17 @@ public class Manager {
           String.format("shutDownBlockCount %d is less than 1", exitCount));
     }
 
-    if (blockTime != null && blockTime.getNextValidTimeAfter(new Date(headTime)) == null) {
-      throw new IllegalArgumentException(
-          String.format("shutDownBlockTime %s is illegal", blockTime));
+    if (blockTime != null) {
+      List<Date> matches = nextCronMatches(blockTime, headTime);
+      if (matches.isEmpty()) {
+        throw new IllegalArgumentException(
+            String.format("shutDownBlockTime %s is illegal", blockTime));
+      }
+      autoStopTime = matches.get(0).getTime();
+      logger.info("Auto-stop: shutDownBlockTime {}, head block time {}, next cron matches {}. "
+              + "The target is the first block at or after the first match.",
+          blockTime, formatAutoStopTime(new Date(headTime)),
+          matches.stream().map(this::formatAutoStopTime).collect(Collectors.toList()));
     }
 
     if (exitHeight > 0 && exitCount > 0) {
@@ -781,6 +1765,23 @@ public class Manager {
     }
     // init
     latestSolidityNumShutDown = CommonParameter.getInstance().getShutdownBlockHeight();
+  }
+
+  private List<Date> nextCronMatches(CronExpression cron, long headTime) {
+    List<Date> matches = new ArrayList<>(AUTO_STOP_PREVIEW_COUNT);
+    Date next = new Date(headTime);
+    for (int i = 0; i < AUTO_STOP_PREVIEW_COUNT; i++) {
+      next = cron.getNextValidTimeAfter(next);
+      if (next == null) {
+        break;
+      }
+      matches.add(next);
+    }
+    return matches;
+  }
+
+  private String formatAutoStopTime(Date time) {
+    return AUTO_STOP_TIME_FORMAT.format(time.toInstant());
   }
 
   public AccountStore getAccountStore() {
@@ -889,6 +1890,15 @@ public class Manager {
       TooBigTransactionException, TransactionExpirationException,
       ReceiptCheckErrException, VMIllegalException, TooBigTransactionResultException {
 
+    if (trx.hasAuths()) {
+      throw new ContractValidateException("Transaction auths are not supported.");
+    }
+
+    if (trx.isAccountCreateNonNormalType()) {
+      throw new ContractValidateException(
+          "AccountCreateContract only supports the Normal account type.");
+    }
+
     if (isShieldedTransaction(trx.getInstance()) && !chainBaseManager.getDynamicPropertiesStore()
         .supportShieldedTransaction()) {
       throw new ContractValidateException("ShieldedTransferContract is not supported.");
@@ -924,6 +1934,15 @@ public class Manager {
         synchronized (this) {
           if (isShieldedTransaction(trx.getInstance())
                   && shieldedTransInPendingCounts.get() >= shieldedTransInPendingMaxCounts) {
+            return false;
+          }
+          // A transaction flushes at most up to the solidified height. Past the auto-stop height,
+          // only block pushes may move the persisted height, so the transaction is rejected
+          // before it can step over the target.
+          long stopHeight = latestSolidityNumShutDown;
+          if (stopHeight > 0
+              && getDynamicPropertiesStore().getLatestSolidifiedBlockNum() > stopHeight
+              && getDynamicPropertiesStore().getLatestBlockHeaderNumberFromDB() <= stopHeight) {
             return false;
           }
           if (!session.valid()) {
@@ -1039,14 +2058,46 @@ public class Manager {
       logger.info("Start to erase block: {}.", oldHeadBlock);
       khaosDb.pop();
       revokingStore.fastPop();
+      rewindPathStateRootAfterPop();
       logger.info("End to erase block: {}.", oldHeadBlock);
-      oldHeadBlock.getTransactions().forEach(tc ->
-          poppedTransactions.add(new TransactionCapsule(tc.getInstance())));
+      if (autoStopTime > 0 && oldHeadBlock.getNum() <= latestSolidityNumShutDown) {
+        latestSolidityNumShutDown = -1;
+      }
+      oldHeadBlock.getTransactions().forEach(tc -> {
+        if (isMultiSignTransaction(tc.getInstance())) {
+          ownerAddressSet.add(ByteArray.toHexString(tc.getOwnerAddress()));
+        }
+        poppedTransactions.add(new TransactionCapsule(tc.getInstance()));
+      });
       Metrics.gaugeInc(MetricKeys.Gauge.MANAGER_QUEUE, oldHeadBlock.getTransactions().size(),
           MetricLabels.Gauge.QUEUE_POPPED);
 
     } catch (ItemNotFoundException | BadItemException e) {
       logger.warn(e.getMessage(), e);
+    }
+  }
+
+  /** Keeps the non-consensus path-state head aligned after Chainbase owns a successful pop. */
+  private void rewindPathStateRootAfterPop() {
+    PathStateHead owner = pathStateSnapshotHead;
+    if (owner == null) {
+      return;
+    }
+    long canonicalNumber = getDynamicPropertiesStore().getLatestBlockHeaderNumber();
+    byte[] canonicalHash = getDynamicPropertiesStore().getLatestBlockHeaderHash().getBytes();
+    try {
+      PathStateRootMetadata rewound = owner.rewindTo(canonicalNumber, canonicalHash);
+      PathStateRuntimeAttachment runtime = pathStateRuntime;
+      if (runtime != null) {
+        runtime.synchronizeReadyHead(rewound);
+      }
+    } catch (java.io.IOException | RuntimeException failure) {
+      PathStateRuntimeAttachment runtime = pathStateRuntime;
+      if (runtime != null) {
+        runtime.failAt(PathStateRuntimeAttachment.FailureStage.REORG,
+            canonicalNumber, canonicalHash, failure);
+      }
+      logger.error("Path-state short-reorg rewind failed after canonical block pop", failure);
     }
   }
 
@@ -1065,22 +2116,37 @@ public class Manager {
       TooBigTransactionException, DupTransactionException, TaposException,
       ValidateScheduleException, ReceiptCheckErrException, VMIllegalException,
       TooBigTransactionResultException, ZksnarkException, BadBlockException, EventBloomException {
+    long startedNanos = System.nanoTime();
     processBlock(block, txs);
+    long processedNanos = System.nanoTime();
     chainBaseManager.getBlockStore().put(block.getBlockId().getBytes(), block);
     chainBaseManager.getBlockIndexStore().put(block.getBlockId());
     if (block.getTransactions().size() != 0) {
       chainBaseManager.getTransactionRetStore()
           .put(ByteArray.fromLong(block.getNum()), block.getResult());
     }
+    long storedNanos = System.nanoTime();
 
     updateFork(block);
+    long forkUpdatedNanos = System.nanoTime();
+    logger.info("ApplyBlock outer stages: head={}, processMs={}, storeMs={}, forkMs={}, totalMs={}",
+        block.getNum(), elapsedMillis(startedNanos, processedNanos),
+        elapsedMillis(processedNanos, storedNanos),
+        elapsedMillis(storedNanos, forkUpdatedNanos),
+        elapsedMillis(startedNanos, forkUpdatedNanos));
+    if (autoStopTime > 0 && latestSolidityNumShutDown <= 0
+        && block.getTimeStamp() >= autoStopTime) {
+      latestSolidityNumShutDown = block.getNum();
+    }
     if (System.currentTimeMillis() - block.getTimeStamp() >= 60_000) {
       revokingStore.setMaxFlushCount(maxFlushCount);
-      if (Args.getInstance().getShutdownBlockTime() != null
-          && Args.getInstance().getShutdownBlockTime().getNextValidTimeAfter(
-            new Date(block.getTimeStamp() - maxFlushCount * 1000 * 3L))
-          .compareTo(new Date(block.getTimeStamp())) <= 0) {
-        revokingStore.setMaxFlushCount(SnapshotManager.DEFAULT_MIN_FLUSH_COUNT);
+      CronExpression shutdownBlockTime = Args.getInstance().getShutdownBlockTime();
+      if (shutdownBlockTime != null) {
+        Date nextStopTime = shutdownBlockTime.getNextValidTimeAfter(
+            new Date(block.getTimeStamp() - maxFlushCount * 1000 * 3L));
+        if (nextStopTime != null && nextStopTime.compareTo(new Date(block.getTimeStamp())) <= 0) {
+          revokingStore.setMaxFlushCount(SnapshotManager.DEFAULT_MIN_FLUSH_COUNT);
+        }
       }
       if (latestSolidityNumShutDown > 0 && latestSolidityNumShutDown - block.getNum()
           <= maxFlushCount) {
@@ -1088,7 +2154,114 @@ public class Manager {
       }
     } else {
       revokingStore.setMaxFlushCount(SnapshotManager.DEFAULT_MIN_FLUSH_COUNT);
+      CommonCheckpointRuntimeAttachment common = commonCheckpointRuntime;
+      if (common != null) {
+        common.requestFastServingCatchUp();
+      }
     }
+  }
+
+  private static final class BlockApplyMetrics {
+    private static final Histogram DURATION = Histogram.build()
+        .name("tron_block_apply_stage_seconds")
+        .help("Session opening including checkpoint, or block execution, in successful blocks.")
+        .labelNames("stage").register();
+  }
+
+  /**
+   * Ends a canonical block session. Form OFF is the upstream {@code ISession.commit()} (07-B, D3):
+   * no block metadata, no P66 materialization, no derived artifacts. Form ON runs the block-final
+   * pipeline.
+   */
+  private void commitBlockSession(ISession blockSession, BlockCapsule block) {
+    if (!archiveFeaturesEnabled) {
+      blockSession.commit();
+      return;
+    }
+    finalizeBlockSession(blockSession, block);
+  }
+
+  private void finalizeBlockSession(ISession blockSession, BlockCapsule block) {
+    byte[] carriedRoot = block.getStateRoot();
+    blockSession.finalizeBlock(BlockSnapshotMeta.forBlock(
+        block.getNum(), block.getBlockId().getBytes(), block.getParentHash().getBytes(),
+        block.getTimeStamp()), stages -> {
+          stages.normalizeSnapshot();
+          stages.startBlockDiff();
+          stages.buildPathState();
+          stages.completeArtifacts();
+          storeMissingPathStateRoot(block);
+          stages.commitSession();
+        });
+    // Header diagnosis is observational and must remain after the commit handoff.  It must not
+    // become a second state-root publication path or be used as proof that checkpoint flush has
+    // completed.
+    diagnosePathStateHeader(block, carriedRoot);
+  }
+
+  /** Stores optional local metadata in the same reversible block layer, after full execution. */
+  private void storeMissingPathStateRoot(BlockCapsule block) {
+    if (block.getStateRoot().length != 0 || pathStateRuntime == null
+        || pathStateSnapshotHead == null) {
+      return;
+    }
+    byte[] blockHash = block.getBlockId().getBytes();
+    if (!pathStateRuntime.isReadyForHeaderDiagnostic(block.getNum(), blockHash)) {
+      return;
+    }
+    byte[] root;
+    try {
+      PathStateRootMetadata local = pathStateSnapshotHead.getHead();
+      if (local.getBlockNumber() != block.getNum()
+          || !Arrays.equals(local.getBlockHash(), blockHash)) {
+        return;
+      }
+      root = local.getStateRoot();
+      if (root == null || root.length != 32) {
+        return;
+      }
+    } catch (java.io.IOException | RuntimeException unavailable) {
+      logger.warn("Path-state local root unavailable for block storage", unavailable);
+      return;
+    }
+    // BlockStore is not a state-root participant. Its replacement stays in this block's
+    // Snapshot; neither the captured state mutations nor the signed raw header change.
+    BlockCapsule stored = new BlockCapsule(block.getInstance());
+    stored.setStateRoot(root);
+    chainBaseManager.getBlockStore().put(blockHash, stored);
+    block.setStateRoot(root);
+  }
+
+  private void diagnosePathStateHeader(BlockCapsule block, byte[] carriedRoot) {
+    PathStateRuntimeAttachment runtime = pathStateRuntime;
+    if (runtime == null) {
+      return;
+    }
+    byte[] blockHash = block.getBlockId().getBytes();
+    boolean carriedRootUsable = carriedRoot != null && carriedRoot.length == 32;
+    boolean ready = runtime.isReadyForHeaderDiagnostic(block.getNum(), blockHash);
+    byte[] localRoot = null;
+    boolean ownerRead = false;
+    long ownerReadStartedNanos = System.nanoTime();
+    try {
+      PathStateHead owner = pathStateSnapshotHead;
+      if (carriedRootUsable && ready && owner != null) {
+        ownerRead = true;
+        PathStateRootMetadata local = owner.getHead();
+        if (local.getBlockNumber() == block.getNum()
+            && Arrays.equals(local.getBlockHash(), blockHash)) {
+          localRoot = local.getStateRoot();
+        }
+      }
+    } catch (java.io.IOException | RuntimeException diagnosticFailure) {
+      logger.warn("Path-state local root unavailable for header diagnostic", diagnosticFailure);
+    }
+    long ownerReadMicros = TimeUnit.NANOSECONDS.toMicros(
+        System.nanoTime() - ownerReadStartedNanos);
+    runtime.diagnoseHeader(block.getNum(), blockHash, carriedRoot, localRoot);
+    logger.info("Path-state header diagnostic access: head={}, ownerRead={}, "
+            + "skippedNotReady={}, carriedRootUsable={}, ownerReadMicros={}",
+        block.getNum(), ownerRead, !ready, carriedRootUsable, ownerReadMicros);
   }
 
   private void switchFork(BlockCapsule newHead)
@@ -1112,16 +2285,26 @@ public class Manager {
       logger.info(
           "This is not the most recent common ancestor, "
               + "need to remove all blocks in the fork chain.");
-      BlockCapsule tmp = newHead;
+      KhaosBlock tmp = khaosDb.getMiniStore().getByHash(newHead.getBlockId());
       while (tmp != null) {
-        khaosDb.removeBlk(tmp.getBlockId());
-        tmp = khaosDb.getBlock(tmp.getParentHash());
+        khaosDb.removeBlk(tmp.getId());
+        tmp = khaosDb.getMiniStore().getByHash(tmp.getParentHash());
       }
 
       throw e;
     }
 
     if (CollectionUtils.isNotEmpty(binaryTree.getValue())) {
+      long ancestorNum = binaryTree.getValue().peekLast().getNum() - 1;
+      long solidifiedNum = getDynamicPropertiesStore().getLatestSolidifiedBlockNum();
+      if (ancestorNum < solidifiedNum) {
+        Metrics.counterInc(MetricKeys.Counter.BLOCK_FORK, 1, MetricLabels.FAIL);
+        MetricsUtil.meterMark(MetricsKey.BLOCKCHAIN_FAIL_FORK_COUNT);
+        binaryTree.getKey().forEach(block -> khaosDb.removeBlk(block.getId()));
+        khaosDb.setHead(binaryTree.getValue().peekFirst());
+        throw new BadBlockException(String.format(
+            "Fork common ancestor %d is below solidified block %d", ancestorNum, solidifiedNum));
+      }
       while (!getDynamicPropertiesStore()
           .getLatestBlockHeaderHash()
           .equals(binaryTree.getValue().peekLast().getParentHash())) {
@@ -1137,79 +2320,64 @@ public class Manager {
     if (CollectionUtils.isNotEmpty(binaryTree.getKey())) {
       List<KhaosBlock> first = new ArrayList<>(binaryTree.getKey());
       Collections.reverse(first);
+      Sha256Hash parentHash = first.get(0).getParentHash();
       for (KhaosBlock item : first) {
-        Exception exception = null;
-        // todo  process the exception carefully later
         try (ISession tmpSession = revokingStore.buildSession()) {
-          if (!item.getBlk().validateSignature(
+          BlockCapsule forkBlock = item.getId().equals(newHead.getBlockId())
+              ? newHead : item.getBlk();
+          if (!forkBlock.validateSignature(
               getDynamicPropertiesStore(), getAccountStore())) {
             throw new ValidateSignatureException(
-                "switch fork: block " + item.getBlk().getNum() + " signature invalid");
+                "switch fork: block " + item.getNum() + " signature invalid");
           }
           // The new branch is applied on a rewound, diverged state where account permissions
           // may have changed, so a cached signature-verification result is no longer
           // trustworthy. Clear it to force every transaction to re-validate its signature
           // against the fork-chain state.
-          for (TransactionCapsule tx : item.getBlk().getTransactions()) {
+          for (TransactionCapsule tx : forkBlock.getTransactions()) {
             tx.setVerified(false);
           }
-          applyBlock(item.getBlk().setSwitch(true));
-          tmpSession.commit();
-        } catch (AccountResourceInsufficientException
-            | ValidateSignatureException
-            | ContractValidateException
-            | ContractExeException
-            | TaposException
-            | DupTransactionException
-            | TransactionExpirationException
-            | ReceiptCheckErrException
-            | TooBigTransactionException
-            | TooBigTransactionResultException
-            | ValidateScheduleException
-            | VMIllegalException
-            | ZksnarkException
-            | BadBlockException e) {
-          logger.warn(e.getMessage(), e);
-          exception = e;
-          throw e;
-        } finally {
-          if (exception != null) {
-            Metrics.counterInc(MetricKeys.Counter.BLOCK_FORK, 1, MetricLabels.FAIL);
-            MetricsUtil.meterMark(MetricsKey.BLOCKCHAIN_FAIL_FORK_COUNT);
-            logger.warn("Switch back because exception thrown while switching forks.", exception);
-            first.forEach(khaosBlock -> khaosDb.removeBlk(khaosBlock.getBlk().getBlockId()));
-            khaosDb.setHead(binaryTree.getValue().peekFirst());
+          applyBlock(forkBlock.setSwitch(true));
+          commitBlockSession(tmpSession, forkBlock);
+          item.commit(forkBlock);
+        } catch (Exception switchException) {
+          Metrics.counterInc(MetricKeys.Counter.BLOCK_FORK, 1, MetricLabels.FAIL);
+          MetricsUtil.meterMark(MetricsKey.BLOCKCHAIN_FAIL_FORK_COUNT);
 
-            while (!getDynamicPropertiesStore()
-                .getLatestBlockHeaderHash()
-                .equals(binaryTree.getValue().peekLast().getParentHash())) {
-              eraseBlock();
-            }
+          logger.warn("Failed to switch fork at block {}, restoring previous chain.",
+              item.getId().getString(), switchException);
 
-            List<KhaosBlock> second = new ArrayList<>(binaryTree.getValue());
-            Collections.reverse(second);
-            for (KhaosBlock khaosBlock : second) {
-              // todo  process the exception carefully later
-              try (ISession tmpSession = revokingStore.buildSession()) {
-                applyBlock(khaosBlock.getBlk().setSwitch(true));
-                tmpSession.commit();
-              } catch (AccountResourceInsufficientException
-                  | ValidateSignatureException
-                  | ContractValidateException
-                  | ContractExeException
-                  | TaposException
-                  | DupTransactionException
-                  | TransactionExpirationException
-                  | TooBigTransactionException
-                  | ValidateScheduleException
-                  | ZksnarkException e) {
-                logger.warn(e.getMessage(), e);
-              }
+          first.stream()
+              .filter(block -> !block.isProcessed())
+              .forEach(block -> khaosDb.removeBlk(block.getId()));
+
+          while (!getDynamicPropertiesStore()
+              .getLatestBlockHeaderHash()
+              .equals(parentHash)) {
+            eraseBlock();
+          }
+
+          khaosDb.setHead(khaosDb.getMiniStore().getByHash(parentHash));
+
+          List<KhaosBlock> second = new ArrayList<>(binaryTree.getValue());
+          Collections.reverse(second);
+          for (KhaosBlock khaosBlock : second) {
+            try (ISession tmpSession = revokingStore.buildSession()) {
+              applyBlock(khaosBlock.getBlk().setSwitch(true));
+              commitBlockSession(tmpSession, khaosBlock.getBlk());
+              khaosDb.setHead(khaosBlock);
+            } catch (Exception restoreException) {
+              restoreException.addSuppressed(switchException);
+              logger.error("Failed to restore previous chain at block {}.",
+                  khaosBlock.getId().getString(), restoreException);
+              throw restoreException;
             }
           }
+          throw switchException;
         }
       }
       // only reached when the whole new branch applied cleanly; a failed switch rethrows above
+      khaosDb.setHead(binaryTree.getKey().peekFirst());
       reApplyBlockEvents(first);
     }
 
@@ -1260,7 +2428,9 @@ public class Manager {
     block.getTransactions().forEach(capsule -> {
       String address = Hex.toHexString(capsule.getOwnerAddress());
       String txId = Hex.toHexString(capsule.getTransactionId().getBytes());
-      if (multiAddresses.contains(address) || !isSameSig(capsule, txMap.get(txId))) {
+      TransactionCapsule pendingTx = txMap.get(txId);
+      if (multiAddresses.contains(address) || pendingTx == null || !pendingTx.isVerified()
+          || !isSameSig(capsule, pendingTx)) {
         txs.add(capsule);
       } else {
         capsule.setVerified(true);
@@ -1271,7 +2441,9 @@ public class Manager {
   }
 
   /**
-   * save a block.
+   * Save a block. Untrusted callers must first use network prevalidation to check its timestamp,
+   * transaction structure and Merkle root. Check witness signatures before broadcast as well.
+   * Received block witness authorization is checked against committed state before admission.
    */
   public void pushBlock(final BlockCapsule block)
       throws ValidateSignatureException, ContractValidateException, ContractExeException,
@@ -1280,16 +2452,26 @@ public class Manager {
       DupTransactionException, TransactionExpirationException,
       BadNumberBlockException, BadBlockException, NonCommonBlockException,
       ReceiptCheckErrException, VMIllegalException, ZksnarkException, EventBloomException {
+    pushBlock(block, false);
+  }
+
+  /** Saves a block while preserving the explicit network sync/live source transition. */
+  public void pushBlock(final BlockCapsule block, boolean syncSource)
+      throws ValidateSignatureException, ContractValidateException, ContractExeException,
+      UnLinkedBlockException, ValidateScheduleException, AccountResourceInsufficientException,
+      TaposException, TooBigTransactionException, TooBigTransactionResultException,
+      DupTransactionException, TransactionExpirationException,
+      BadNumberBlockException, BadBlockException, NonCommonBlockException,
+      ReceiptCheckErrException, VMIllegalException, ZksnarkException, EventBloomException {
+    if (archiveDiskRedLine != null) {
+      archiveDiskRedLine.check();
+    }
     setBlockWaitLock(true);
     try {
       synchronized (this) {
+        updateStateArchiveServingMode(syncSource);
         Metrics.histogramObserve(blockedTimer.get());
         blockedTimer.remove();
-        if (Metrics.enabled()) {
-          Metrics.histogramObserve(MetricKeys.Histogram.BLOCK_TRANSACTION_COUNT,
-              block.getTransactions().size(),
-              StringUtil.encode58Check(block.getWitnessAddress().toByteArray()));
-        }
         long headerNumber = getDynamicPropertiesStore().getLatestBlockHeaderNumber();
         if (block.getNum() <= headerNumber && khaosDb.containBlockInMiniStore(block.getBlockId())) {
           logger.info("Block {} is already exist.", block.getBlockId().getString());
@@ -1298,22 +2480,23 @@ public class Manager {
         final Histogram.Timer timer = Metrics.histogramStartTimer(
                 MetricKeys.Histogram.BLOCK_PUSH_LATENCY);
         long start = System.currentTimeMillis();
+        long startedNanos = System.nanoTime();
         List<TransactionCapsule> txs = getVerifyTxs(block);
+        long verifiedNanos = System.nanoTime();
         logger.info("Block num: {}, re-push-size: {}, pending-size: {}, "
                         + "block-tx-size: {}, verify-tx-size: {}",
                 block.getNum(), rePushTransactions.size(), pendingTransactions.size(),
                 block.getTransactions().size(), txs.size());
 
-        if (CommonParameter.getInstance().getShutdownBlockTime() != null
-                && CommonParameter.getInstance().getShutdownBlockTime()
-                .isSatisfiedBy(new Date(block.getTimeStamp()))) {
-          latestSolidityNumShutDown = block.getNum();
-        }
-
         try (PendingManager pm = new PendingManager(this)) {
 
           if (!block.generatedByMyself) {
-            block.validateMerkleRoot();
+            // Pending changes have been reset; use committed witness permissions for admission.
+            // switchFork also verifies admitted fork blocks against their own parent state.
+            if (!block.validateSignature(getDynamicPropertiesStore(), getAccountStore())) {
+              throw new ValidateSignatureException(
+                  "block " + block.getNum() + " signature invalid");
+            }
             consensus.receiveBlock(block);
           }
 
@@ -1359,36 +2542,43 @@ public class Manager {
                       "******** Before switchFork ******* push block: {}, new block: {}, "
                           + "dynamic head num: {}, dynamic head hash: {}, "
                           + "dynamic head timestamp: {}, khaosDb head: {}, "
-                          + "khaosDb miniStore size: {}, khaosDb unlinkMiniStore size: {}.",
+                          + "khaosDb miniStore size: {}.",
                   block, newBlock,
                   chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderNumber(),
                   chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderHash(),
                   chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderTimestamp(),
-                  khaosDb.getHead(), khaosDb.getMiniStore().size(),
-                  khaosDb.getMiniUnlinkedStore().size());
+                  khaosDb.getHeadId(), khaosDb.getMiniStore().size());
               synchronized (forkLock) {
                 switchFork(newBlock);
               }
+              onBlockApplied(block);
               logger.info(SAVE_BLOCK, newBlock);
 
               logger.warn(
                   "******** After switchFork ******* push block: {}, new block: {}, "
                       + "dynamic head num: {}, dynamic head hash: {}, "
                       + "dynamic head timestamp: {}, khaosDb head: {}, "
-                      + "khaosDb miniStore size: {}, khaosDb unlinkMiniStore size: {}.",
+                      + "khaosDb miniStore size: {}.",
                   block, newBlock,
                   chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderNumber(),
                   chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderHash(),
                   chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderTimestamp(),
-                  khaosDb.getHead(), khaosDb.getMiniStore().size(),
-                  khaosDb.getMiniUnlinkedStore().size());
+                  khaosDb.getHeadId(), khaosDb.getMiniStore().size());
 
               return;
             }
             long oldSolidNum = getDynamicPropertiesStore().getLatestSolidifiedBlockNum();
+            long applyStartedNanos = System.nanoTime();
+            long sessionOpenedNanos;
+            long appliedNanos;
+            long committedNanos;
             try (ISession tmpSession = revokingStore.buildSession()) {
+              sessionOpenedNanos = System.nanoTime();
               applyBlock(newBlock, txs);
-              tmpSession.commit();
+              appliedNanos = System.nanoTime();
+              commitBlockSession(tmpSession, newBlock);
+              committedNanos = System.nanoTime();
+              khaosDb.getMiniStore().getByHash(newBlock.getBlockId()).commit(newBlock);
             } catch (Throwable throwable) {
               logger.error(throwable.getMessage(), throwable);
               khaosDb.removeBlk(block.getBlockId());
@@ -1397,7 +2587,26 @@ public class Manager {
             }
             long newSolidNum = getDynamicPropertiesStore().getLatestSolidifiedBlockNum();
             blockTrigger(newBlock, oldSolidNum, newSolidNum);
+            long triggeredNanos = System.nanoTime();
+            if (Boolean.getBoolean("tron.pathstate.attribution") && Metrics.enabled()) {
+              BlockApplyMetrics.DURATION.labels("session_open")
+                  .observe((sessionOpenedNanos - applyStartedNanos) / 1e9);
+              BlockApplyMetrics.DURATION.labels("block_execute")
+                  .observe((appliedNanos - sessionOpenedNanos) / 1e9);
+            }
+            logger.debug("PushBlock core stages: head={}, verifyMs={}, preApplyMs={}, applyMs={}, "
+                    + "commitMs={}, triggerMs={}, throughTriggerMs={}, sessionOpenMs={}, "
+                    + "blockExecuteMs={}", newBlock.getNum(),
+                elapsedMillis(startedNanos, verifiedNanos),
+                elapsedMillis(verifiedNanos, applyStartedNanos),
+                elapsedMillis(applyStartedNanos, appliedNanos),
+                elapsedMillis(appliedNanos, committedNanos),
+                elapsedMillis(committedNanos, triggeredNanos),
+                elapsedMillis(startedNanos, triggeredNanos),
+                elapsedMillis(applyStartedNanos, sessionOpenedNanos),
+                elapsedMillis(sessionOpenedNanos, appliedNanos));
           }
+          onBlockApplied(block);
           logger.info(SAVE_BLOCK, newBlock);
         }
         //clear ownerAddressSet
@@ -1426,6 +2635,18 @@ public class Manager {
     }
   }
 
+  private static long elapsedMillis(long startedNanos, long completedNanos) {
+    return TimeUnit.NANOSECONDS.toMillis(completedNanos - startedNanos);
+  }
+
+  private void onBlockApplied(BlockCapsule block) {
+    if (Metrics.enabled()) {
+      Metrics.histogramObserve(MetricKeys.Histogram.BLOCK_TRANSACTION_COUNT,
+          block.getTransactions().size(),
+          StringUtil.encode58Check(block.getWitnessAddress().toByteArray()));
+    }
+  }
+
   void blockTrigger(final BlockCapsule block, long oldSolid, long newSolid) {
     // post block and logs for jsonrpc
     try {
@@ -1451,7 +2672,7 @@ public class Manager {
     } catch (Exception e) {
       logger.error("Block trigger failed. head: {}, oldSolid: {}, newSolid: {}",
           block.getNum(), oldSolid, newSolid, e);
-      throw new TronError(e, TronError.ErrCode.EVENT_SUBSCRIBE_ERROR);
+      throw ExitManager.requestExit(new TronError(e, TronError.ErrCode.EVENT_SUBSCRIBE_ERROR));
     }
   }
 
@@ -1464,10 +2685,24 @@ public class Manager {
         .saveLatestBlockHeaderNumber(block.getNum());
     chainBaseManager.getDynamicPropertiesStore()
         .saveLatestBlockHeaderTimestamp(block.getTimeStamp());
-    revokingStore.setMaxSize((int) (
-        chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderNumber()
-            - chainBaseManager.getDynamicPropertiesStore().getLatestSolidifiedBlockNum()
-            + 1));
+    if (archiveFeaturesEnabled && Args.getInstance().isSolidityNode()) {
+      // TrustNode supplies solid blocks. Capture this property before block finalization,
+      // so RD, PathState and Common all include it and session rollback restores it.
+      chainBaseManager.getDynamicPropertiesStore().saveLatestSolidifiedBlockNum(block.getNum());
+    }
+    long maxSize = chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderNumber()
+        - chainBaseManager.getDynamicPropertiesStore().getLatestSolidifiedBlockNum() + 1;
+    // A solid height jump flushes several heights at once, so keep the layers above the auto-stop
+    // height until the persisted height reaches it. A fork switch applies several blocks under one
+    // stop check, so it also holds at that height. The next check can then see the exact height.
+    long stopHeight = latestSolidityNumShutDown;
+    if (stopHeight > 0) {
+      long persisted = getDynamicPropertiesStore().getLatestBlockHeaderNumberFromDB();
+      if (persisted < stopHeight || (persisted == stopHeight && block.isSwitch())) {
+        maxSize = StrictMathWrapper.max(maxSize, block.getNum() - stopHeight);
+      }
+    }
+    revokingStore.setMaxSize((int) maxSize);
     khaosDb.setMaxSize((int)
         (chainBaseManager.getDynamicPropertiesStore().getLatestBlockHeaderNumber()
             - chainBaseManager.getDynamicPropertiesStore().getLatestSolidifiedBlockNum()
@@ -1494,11 +2729,10 @@ public class Manager {
     }
 
     LinkedList<BlockId> result = blockCapsules.stream()
-        .map(KhaosBlock::getBlk)
-        .map(BlockCapsule::getBlockId)
+        .map(KhaosBlock::getId)
         .collect(Collectors.toCollection(LinkedList::new));
 
-    result.add(blockCapsules.peekLast().getBlk().getParentBlockId());
+    result.add(new BlockId(blockCapsules.peekLast().getParentHash()));
 
     return result;
   }
@@ -1515,11 +2749,11 @@ public class Manager {
       return null;
     }
     Sha256Hash txId = trxCap.getTransactionId();
-    if (trxCap.getInstance().getRawData().getContractList().size() != 1) {
+    int contractCount = trxCap.getInstance().getRawData().getContractCount();
+    if (contractCount != 1) {
       throw new ContractSizeNotEqualToOneException(
-          String.format(
-              "tx %s contract size should be exactly 1, this is extend feature ,actual :%d",
-              txId, trxCap.getInstance().getRawData().getContractList().size()));
+          String.format("tx %s " + ActuatorConstant.CONTRACT_SIZE_NOT_EQUAL_TO_ONE,
+              txId, contractCount));
     }
     Contract contract = trxCap.getInstance().getRawData().getContract(0);
     final Histogram.Timer requestTimer = Metrics.histogramStartTimer(
@@ -1534,6 +2768,7 @@ public class Manager {
       trxCap.setInBlock(true);
     }
 
+    long detailStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.VALIDATE);
     validateTapos(trxCap);
     validateCommon(trxCap);
 
@@ -1548,14 +2783,25 @@ public class Manager {
     if (!trxCap.isInBlock()) {
       trxCap.sanitize();
     }
+    ExecutionAttribution.stage("validate", detailStarted);
+    detailStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.TRACE_INIT);
     TransactionTrace trace = new TransactionTrace(trxCap, StoreFactory.getInstance(),
         new RuntimeImpl());
     trxCap.setTrxTrace(trace);
 
+    ExecutionAttribution.stage("trace_init", detailStarted);
+    long feePartStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.BANDWIDTH);
     consumeBandwidth(trxCap, trace);
+    ExecutionAttribution.stage("bandwidth", feePartStarted);
+    feePartStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.MULTISIGN);
     consumeMultiSignFee(trxCap, trace);
+    ExecutionAttribution.stage("multisign", feePartStarted);
+    feePartStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.MEMO);
     consumeMemoFee(trxCap, trace);
+    ExecutionAttribution.stage("memo", feePartStarted);
 
+    ExecutionAttribution.stage("fees", detailStarted);
+    detailStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.RUNTIME);
     trace.init(blockCap, eventPluginLoaded);
     trace.checkIsConstant();
     trace.exec();
@@ -1575,10 +2821,14 @@ public class Manager {
       }
     }
 
+    ExecutionAttribution.stage("runtime", detailStarted);
+    detailStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.FINALIZATION);
     trace.finalization();
     if (getDynamicPropertiesStore().supportVM()) {
       trxCap.setResult(trace.getTransactionContext());
     }
+    ExecutionAttribution.stage("finalization", detailStarted);
+    detailStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.RESULT);
     chainBaseManager.getTransactionStore().put(trxCap.getTransactionId().getBytes(), trxCap);
 
     Optional.ofNullable(transactionCache)
@@ -1622,6 +2872,8 @@ public class Manager {
              Hex.toHexString(transactionInfo.getId()), cost, type, contract.getType().name());
     }
     Metrics.histogramObserve(requestTimer);
+    ExecutionAttribution.stage("result", detailStarted);
+    ExecutionAttribution.phase(ExecutionAttribution.Phase.OTHER);
     return transactionInfo.getInstance();
   }
 
@@ -1757,9 +3009,9 @@ public class Manager {
     blockCapsule.addAllTransactions(toBePacked);
     accountStateCallBack.executeGenerateFinish();
 
+    blockCapsule.setMerkleRoot();
     session.reset();
 
-    blockCapsule.setMerkleRoot();
     blockCapsule.sign(miner.getPrivateKey());
 
     BlockCapsule capsule = new BlockCapsule(blockCapsule.getInstance());
@@ -1787,7 +3039,8 @@ public class Manager {
   private boolean isMultiSignTransaction(Transaction transaction) {
     Contract contract = transaction.getRawData().getContract(0);
     switch (contract.getType()) {
-      case AccountPermissionUpdateContract: {
+      case AccountPermissionUpdateContract:
+      case WitnessCreateContract: {
         return true;
       }
       default:
@@ -1852,6 +3105,7 @@ public class Manager {
       DupTransactionException, TransactionExpirationException, ValidateScheduleException,
       ReceiptCheckErrException, VMIllegalException, TooBigTransactionResultException,
       ZksnarkException, BadBlockException, EventBloomException {
+    long startedNanos = System.nanoTime();
     // todo set revoking db max size.
 
     // checkWitness
@@ -1876,9 +3130,14 @@ public class Manager {
     TransactionRetCapsule transactionRetCapsule =
         new TransactionRetCapsule(block);
     HistoryBlockHashUtil.write(this, block);
-    try {
+    long transactionStartedNanos = System.nanoTime();
+    try (ExecutionAttribution detail = ExecutionAttribution.open(
+        block.getNum(), block.getBlockId().toString())) {
+      long loopStarted = ExecutionAttribution.start();
       merkleContainer.resetCurrentMerkleTree();
+      ExecutionAttribution.phase(ExecutionAttribution.Phase.CALLBACK);
       accountStateCallBack.preExecute(block);
+      ExecutionAttribution.phase(ExecutionAttribution.Phase.OTHER);
       List<TransactionInfo> results = new ArrayList<>();
       long num = block.getNum();
       for (TransactionCapsule transactionCapsule : block.getTransactions()) {
@@ -1893,18 +3152,31 @@ public class Manager {
         if (block.generatedByMyself) {
           transactionCapsule.setVerified(true);
         }
+        long callbackStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.CALLBACK);
         accountStateCallBack.preExeTrans();
+        ExecutionAttribution.stage("callback", callbackStarted);
+        ExecutionAttribution.phase(ExecutionAttribution.Phase.OTHER);
         TransactionInfo result = processTransaction(transactionCapsule, block);
+        callbackStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.CALLBACK);
         accountStateCallBack.exeTransFinish();
+        ExecutionAttribution.stage("callback", callbackStarted);
+        ExecutionAttribution.phase(ExecutionAttribution.Phase.OTHER);
         if (Objects.nonNull(result)) {
           results.add(result);
         }
       }
       transactionRetCapsule.addAllTransactionInfos(results);
+      long finishStarted = ExecutionAttribution.start(ExecutionAttribution.Phase.CALLBACK);
       accountStateCallBack.executePushFinish();
+      ExecutionAttribution.stage("callback", finishStarted);
+      ExecutionAttribution.stage("loop", loopStarted);
+      if (detail != null) {
+        detail.publish();
+      }
     } finally {
       accountStateCallBack.exceptionFinish();
     }
+    long transactionCompletedNanos = System.nanoTime();
     merkleContainer.saveCurrentMerkleTreeAsBestMerkleTree(block.getNum());
     block.setResult(transactionRetCapsule);
     if (getDynamicPropertiesStore().getAllowAdaptiveEnergy() == 1) {
@@ -1919,7 +3191,14 @@ public class Manager {
     boolean flag = chainBaseManager.getDynamicPropertiesStore().getNextMaintenanceTime()
         <= block.getTimeStamp();
     if (flag) {
+      boolean strictEcdsaValidation = getDynamicPropertiesStore()
+          .allowStrictEcdsaValidation();
       proposalController.processProposals();
+      if (!strictEcdsaValidation && getDynamicPropertiesStore()
+          .allowStrictEcdsaValidation()) {
+        // Legacy verification results must not survive the consensus-rule activation boundary.
+        invalidateTransactionVerificationCache();
+      }
     }
 
     if (!consensus.applyBlock(block)) {
@@ -1941,6 +3220,19 @@ public class Manager {
         .initBlockSection(transactionRetCapsule);
     chainBaseManager.getSectionBloomStore().write(block.getNum());
     block.setBloom(blockBloom);
+    long completedNanos = System.nanoTime();
+    logger.debug("ProcessBlock stages: head={}, preTxMs={}, txLoopMs={}, postTxMs={}, totalMs={}",
+        block.getNum(), elapsedMillis(startedNanos, transactionStartedNanos),
+        elapsedMillis(transactionStartedNanos, transactionCompletedNanos),
+        elapsedMillis(transactionCompletedNanos, completedNanos),
+        elapsedMillis(startedNanos, completedNanos));
+  }
+
+  private void invalidateTransactionVerificationCache() {
+    pendingTransactions.forEach(tx -> tx.setVerified(false));
+    rePushTransactions.forEach(tx -> tx.setVerified(false));
+    poppedTransactions.forEach(tx -> tx.setVerified(false));
+    pushTransactionQueue.forEach(tx -> tx.setVerified(false));
   }
 
   private void payReward(BlockCapsule block) {
@@ -2109,6 +3401,7 @@ public class Manager {
     Histogram.Timer requestTimer = Metrics.histogramStartTimer(
         MetricKeys.Histogram.VERIFY_SIGN_LATENCY, MetricLabels.TRX);
     try {
+      validateTransactionSignatureLengths(txs);
       CountDownLatch countDownLatch = new CountDownLatch(transSize);
       List<Future<Boolean>> futures = new ArrayList<>(transSize);
 
@@ -2128,6 +3421,20 @@ public class Manager {
       }
     } finally {
       Metrics.histogramObserve(requestTimer);
+    }
+  }
+
+  private void validateTransactionSignatureLengths(List<TransactionCapsule> txs)
+      throws ValidateSignatureException {
+    boolean strictEcdsaValidation = chainBaseManager.getDynamicPropertiesStore()
+        .allowStrictEcdsaValidation();
+    for (TransactionCapsule transaction : txs) {
+      for (ByteString signature : transaction.getInstance().getSignatureList()) {
+        if (signature.size() < Constant.PER_SIGN_LENGTH
+            || (strictEcdsaValidation && !SignUtils.isValidLength(signature.size()))) {
+          throw new ValidateSignatureException("Signature size is " + signature.size());
+        }
+      }
     }
   }
 
@@ -2344,9 +3651,7 @@ public class Manager {
   private void postBlockFilter(final BlockCapsule blockCapsule, boolean solidified) {
     BlockFilterCapsule blockFilterCapsule =
         new BlockFilterCapsule(blockCapsule, solidified);
-    if (!filterCapsuleQueue.offer(blockFilterCapsule)) {
-      logger.info("Too many filters, block filter lost: {}.", blockCapsule.getBlockId());
-    }
+    filterCapsuleQueue.offer(blockFilterCapsule);
   }
 
   private void postLogsFilter(final BlockCapsule blockCapsule, boolean solidified,
@@ -2359,9 +3664,7 @@ public class Manager {
           blockCapsule.getBlockId().toString(), blockCapsule.getBloom(), transactionInfoList,
           solidified, removed);
 
-      if (!filterCapsuleQueue.offer(logsFilterCapsule)) {
-        logger.info("Too many filters, logs filter lost: {}.", blockNumber);
-      }
+      filterCapsuleQueue.offer(logsFilterCapsule);
     }
   }
 
@@ -2638,8 +3941,7 @@ public class Manager {
           List<Transaction> listTransaction = block.getTransactionsList();
           for (Transaction transaction : listTransaction) {
             TransactionInfoCapsule transactionInfoCapsule = getTransactionHistoryStore()
-                    .get(Sha256Hash.hash(CommonParameter.getInstance()
-                            .isECKeyCryptoEngine(), transaction.getRawData().toByteArray()));
+                    .get(Sha256Hash.hash(transaction.getRawData().toByteArray()));
 
             if (transactionInfoCapsule != null) {
               transactionInfoList.addTransactionInfo(transactionInfoCapsule.getInstance());
@@ -2655,14 +3957,81 @@ public class Manager {
   }
 
   public void close() {
+    if (archiveDiskMonitor != null) {
+      archiveDiskMonitor.shutdownNow();
+    }
+    historicalQueryAdmission.stop();
     stopRePushThread();
     stopRePushTriggerThread();
     EventPluginLoader.getInstance().stopPlugin();
-    stopFilterProcessThread();
     stopValidateSignThread();
+    rewardViCalService.stop();
+    closeCommonCheckpoint();
+    closePathStateRoot();
+    closeStateArchive();
     chainBaseManager.shutdown();
     revokingStore.shutdown();
     session.reset();
+  }
+
+  private void closeStateArchive() {
+    StateArchiveRuntimeOwner runtime = stateArchiveRuntime;
+    if (runtime == null) {
+      return;
+    }
+    try {
+      runtime.close();
+      stateArchiveRuntime = null;
+      archiveHistoryWriter = null;
+    } catch (java.io.IOException failure) {
+      throw new IllegalStateException("Failed to close State Archive runtime", failure);
+    }
+  }
+
+  private void closeCommonCheckpoint() {
+    CommonCheckpointRuntimeAttachment runtime = commonCheckpointRuntime;
+    if (runtime == null) {
+      return;
+    }
+    if (!(revokingStore instanceof SnapshotManager)) {
+      throw new IllegalStateException("Common checkpoint runtime lost SnapshotManager ownership");
+    }
+    revokingStore.flushPending();
+    ((SnapshotManager) revokingStore).detachCommonCheckpointRuntime(runtime);
+    runtime.close();
+    commonCheckpointRuntime = null;
+    stateArchiveAppendMaterializer = null;
+    stateArchiveServingLive = false;
+  }
+
+  private void updateStateArchiveServingMode(boolean syncSource) {
+    // The serving worker now derives its lifecycle directly from committed History.
+    stateArchiveServingLive = !syncSource;
+  }
+
+  private void closePathStateRoot() {
+    PathStateRuntimeAttachment runtime = pathStateRuntime;
+    if (runtime != null) {
+      if (!(revokingStore instanceof SnapshotManager)) {
+        throw new IllegalStateException("Path-state runtime lost SnapshotManager ownership");
+      }
+      ((SnapshotManager) revokingStore).detachPathStateRuntime(runtime);
+      try {
+        runtime.close();
+      } catch (java.io.IOException failure) {
+        throw new IllegalStateException("Failed to close PathState runtime", failure);
+      }
+      pathStateRuntime = null;
+    }
+    PathStateHead owner = pathStateSnapshotHead;
+    pathStateSnapshotHead = null;
+    if (owner != null) {
+      try {
+        owner.close();
+      } catch (java.io.IOException failure) {
+        throw new IllegalStateException("Failed to close path-state current head", failure);
+      }
+    }
   }
 
   private static class ValidateSignTask implements Callable<Boolean> {

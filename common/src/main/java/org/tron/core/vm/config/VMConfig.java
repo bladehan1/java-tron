@@ -8,8 +8,6 @@ import org.tron.common.parameter.CommonParameter;
  */
 public class VMConfig {
 
-  private static boolean vmTraceCompressed = false;
-
   @Setter
   private static boolean vmTrace = false;
 
@@ -46,6 +44,11 @@ public class VMConfig {
     public boolean allowTvmSelfdestructRestriction;
     public boolean allowTvmOsaka;
     public boolean allowHardenResourceCalculation;
+    public boolean energyLimitHardFork;
+    public boolean allowStrictEcdsaValidation;
+    public boolean allowOptimizeTvmStorageKey;
+    public boolean allowTvmVotePowerOptimization;
+    public boolean allowTvmResourceOptimization;
   }
 
   // HEAD / block-processing config, written by the consensus path; read by everyone with no
@@ -89,12 +92,9 @@ public class VMConfig {
     return vmTrace;
   }
 
-  public static boolean vmTraceCompressed() {
-    return vmTraceCompressed;
-  }
-
   public static void initVmHardFork(boolean pass) {
     CommonParameter.ENERGY_LIMIT_HARD_FORK = pass;
+    globalSnapshot.energyLimitHardFork = pass;
   }
 
   // The init* setters below mutate the global (HEAD) config in place. They are kept for tests and
@@ -204,8 +204,26 @@ public class VMConfig {
     globalSnapshot.allowHardenResourceCalculation = allow == 1;
   }
 
+  public static void initAllowOptimizeTvmStorageKey(long allow) {
+    globalSnapshot.allowOptimizeTvmStorageKey = allow == 1;
+  }
+
+  public static void initAllowTvmVotePowerOptimization(long allow) {
+    globalSnapshot.allowTvmVotePowerOptimization = allow == 1;
+  }
+
+  public static void initAllowTvmResourceOptimization(long allow) {
+    globalSnapshot.allowTvmResourceOptimization = allow == 1;
+  }
+
+  public static void initAllowStrictEcdsaValidation(long allow) {
+    globalSnapshot.allowStrictEcdsaValidation = allow == 1;
+  }
+
   public static boolean getEnergyLimitHardFork() {
-    return CommonParameter.ENERGY_LIMIT_HARD_FORK;
+    Snapshot local = localSnapshot.get();
+    return local == null ? CommonParameter.ENERGY_LIMIT_HARD_FORK
+        : local.energyLimitHardFork;
   }
 
   public static boolean allowTvmTransferTrc10() {
@@ -310,5 +328,21 @@ public class VMConfig {
 
   public static boolean allowHardenResourceCalculation() {
     return current().allowHardenResourceCalculation;
+  }
+
+  public static boolean allowOptimizeTvmStorageKey() {
+    return current().allowOptimizeTvmStorageKey;
+  }
+
+  public static boolean allowTvmVotePowerOptimization() {
+    return current().allowTvmVotePowerOptimization;
+  }
+
+  public static boolean allowTvmResourceOptimization() {
+    return current().allowTvmResourceOptimization;
+  }
+
+  public static boolean allowStrictEcdsaValidation() {
+    return current().allowStrictEcdsaValidation;
   }
 }
