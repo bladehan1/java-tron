@@ -288,8 +288,11 @@ public class StateArchiveJsonRpcIntegrationTest {
       fixture.enableHistoricalVm();
       fixture.error(-32000, "SELFDESTRUCT is not supported by historical execution",
           "eth_call", call(RPC_CAPABILITY_ADDRESS), "0xa");
-      fixture.error(-32000, "REVERT opcode executed",
-          "eth_call", call(RPC_REVERT_ADDRESS), "0xa");
+      // Revert maps to code 3 with the revert data, matching upstream eth_call semantics.
+      JsonNode revert = fixture.request("eth_call", call(RPC_REVERT_ADDRESS), "0xa");
+      assertEquals(revert.toString(), 3, revert.get("error").get("code").asInt());
+      assertTrue(revert.toString(),
+          revert.get("error").get("message").asText().contains("REVERT opcode executed"));
       assertEquals(fixture.pins, fixture.releases);
     }
   }
@@ -563,8 +566,7 @@ public class StateArchiveJsonRpcIntegrationTest {
         byte[] value = baseline.get(key("storage-row", rawKey));
         return value == null ? null : new StorageRowCapsule(rawKey, value);
       });
-      rpc = new TronJsonRpcImpl(mock(NodeInfoService.class), wallet);
-      rpc.setManager(manager);
+      rpc = new TronJsonRpcImpl(mock(NodeInfoService.class), wallet, manager);
       server = new JsonRpcServer(rpc, TronJsonRpc.class);
       server.setErrorResolver(JsonRpcErrorResolver.INSTANCE);
     }

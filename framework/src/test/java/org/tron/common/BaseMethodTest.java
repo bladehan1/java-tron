@@ -10,6 +10,7 @@ import org.junit.rules.TemporaryFolder;
 import org.tron.common.application.Application;
 import org.tron.common.application.ApplicationFactory;
 import org.tron.common.application.TronApplicationContext;
+import org.tron.common.utils.PeerManagerStateResetter;
 import org.tron.core.ChainBaseManager;
 import org.tron.core.config.DefaultConfig;
 import org.tron.core.config.args.Args;
@@ -44,6 +45,9 @@ public abstract class BaseMethodTest {
   @Rule
   public final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
+  @Rule
+  public final VMConfigRule vmConfigRule = new VMConfigRule();
+
   protected TronApplicationContext context;
   protected Application appT;
   protected Manager dbManager;
@@ -61,6 +65,7 @@ public abstract class BaseMethodTest {
   public final void initContext() throws IOException {
     VMConfig.clearLocalSnapshot();
     OperationRegistry.clearRequestTable();
+    PeerManagerStateResetter.reset();
     String[] baseArgs = new String[]{
         "--output-directory", temporaryFolder.newFolder().toString()};
     String[] allArgs = mergeArgs(baseArgs, extraArgs());

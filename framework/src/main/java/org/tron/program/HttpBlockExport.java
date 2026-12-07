@@ -28,7 +28,7 @@ import org.tron.common.utils.BlockFile;
 import org.tron.common.utils.ByteArray;
 import org.tron.core.capsule.BlockCapsule;
 import org.tron.core.capsule.TransactionCapsule;
-import org.tron.core.services.http.JsonFormat;
+import org.tron.core.services.http.servlets.JsonFormat;
 import org.tron.protos.Protocol.Block;
 import org.tron.protos.Protocol.BlockHeader;
 import org.tron.protos.Protocol.Transaction;
