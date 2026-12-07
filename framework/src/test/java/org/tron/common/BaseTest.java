@@ -5,9 +5,12 @@ import java.io.IOException;
 import javax.annotation.PostConstruct;
 import javax.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
+import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Assert;
+import org.junit.Before;
 import org.junit.ClassRule;
+import org.junit.Rule;
 import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.springframework.test.annotation.DirtiesContext;
@@ -17,6 +20,7 @@ import org.tron.common.application.Application;
 import org.tron.common.crypto.ECKey;
 import org.tron.common.parameter.CommonParameter;
 import org.tron.common.utils.Commons;
+import org.tron.common.utils.PeerManagerStateResetter;
 import org.tron.common.utils.Sha256Hash;
 import org.tron.consensus.base.Param;
 import org.tron.core.ChainBaseManager;
@@ -28,6 +32,8 @@ import org.tron.core.exception.BalanceInsufficientException;
 import org.tron.core.net.peer.PeerConnection;
 import org.tron.core.net.peer.PeerManager;
 import org.tron.core.store.AccountStore;
+import org.tron.core.vm.OperationRegistry;
+import org.tron.core.vm.config.VMConfig;
 import org.tron.protos.Protocol;
 
 /**
@@ -64,6 +70,9 @@ public abstract class BaseTest {
   @ClassRule
   public static final TemporaryFolder temporaryFolder = new TemporaryFolder();
 
+  @Rule
+  public final VMConfigRule vmConfigRule = new VMConfigRule();
+
   @Resource
   protected Manager dbManager;
   @Resource
@@ -74,6 +83,11 @@ public abstract class BaseTest {
 
   private static Application appT1;
 
+
+  @Before
+  public void resetPeerManagerState() {
+    PeerManagerStateResetter.reset();
+  }
 
   @PostConstruct
   private void prepare() {
@@ -87,6 +101,13 @@ public abstract class BaseTest {
       Assert.fail("create temp folder failed");
     }
     return null;
+  }
+
+  @Before
+  @After
+  public final void clearVmRequestState() {
+    VMConfig.clearLocalSnapshot();
+    OperationRegistry.clearRequestTable();
   }
 
   @AfterClass
@@ -127,8 +148,7 @@ public abstract class BaseTest {
 
     ECKey ecKey = ECKey.fromPrivate(privateKey);
     assert ecKey != null;
-    ECKey.ECDSASignature signature = ecKey.sign(Sha256Hash.of(CommonParameter
-        .getInstance().isECKeyCryptoEngine(), raw.toByteArray()).getBytes());
+    ECKey.ECDSASignature signature = ecKey.sign(Sha256Hash.of(raw.toByteArray()).getBytes());
     ByteString sign = ByteString.copyFrom(signature.toByteArray());
 
     Protocol.BlockHeader blockHeader = block.getBlockHeader().toBuilder()

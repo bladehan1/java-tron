@@ -1,8 +1,8 @@
 package org.tron.core.services.jsonrpc;
 
 import static org.tron.core.Wallet.CONTRACT_VALIDATE_ERROR;
-import static org.tron.core.services.http.Util.setTransactionExtraData;
-import static org.tron.core.services.http.Util.setTransactionPermissionId;
+import static org.tron.core.services.http.servlets.Util.setTransactionExtraData;
+import static org.tron.core.services.http.servlets.Util.setTransactionPermissionId;
 import static org.tron.core.services.jsonrpc.JsonRpcApiUtil.FINALIZED_STR;
 import static org.tron.core.services.jsonrpc.JsonRpcApiUtil.HASH_REGEX;
 import static org.tron.core.services.jsonrpc.JsonRpcApiUtil.LATEST_STR;
@@ -20,10 +20,10 @@ import static org.tron.core.services.jsonrpc.JsonRpcApiUtil.triggerCallContract;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.GeneratedMessageV3;
 import java.io.Closeable;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -36,7 +36,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
+import javax.annotation.PostConstruct;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -53,7 +55,9 @@ import org.tron.common.crypto.Hash;
 import org.tron.common.es.ExecutorServiceManager;
 import org.tron.common.logsfilter.ContractEventParser;
 import org.tron.common.logsfilter.capsule.BlockFilterCapsule;
+import org.tron.common.logsfilter.capsule.FilterTriggerCapsule;
 import org.tron.common.logsfilter.capsule.LogsFilterCapsule;
+import org.tron.common.logsfilter.queue.FilterCapsuleQueue;
 import org.tron.common.parameter.CommonParameter;
 import org.tron.common.runtime.vm.DataWord;
 import org.tron.common.utils.ByteArray;
@@ -63,6 +67,7 @@ import org.tron.core.capsule.BlockCapsule;
 import org.tron.core.capsule.TransactionCapsule;
 import org.tron.core.config.args.Args;
 import org.tron.core.db.Manager;
+import org.tron.core.db2.archive.query.session.HistoricalQuerySession;
 import org.tron.core.db2.core.Chainbase;
 import org.tron.core.exception.BadItemException;
 import org.tron.core.exception.ContractExeException;
@@ -71,14 +76,16 @@ import org.tron.core.exception.HeaderNotFound;
 import org.tron.core.exception.ItemNotFoundException;
 import org.tron.core.exception.VMIllegalException;
 import org.tron.core.exception.jsonrpc.JsonRpcExceedLimitException;
+import org.tron.core.exception.jsonrpc.JsonRpcExecutionRevertedException;
 import org.tron.core.exception.jsonrpc.JsonRpcInternalException;
 import org.tron.core.exception.jsonrpc.JsonRpcInvalidParamsException;
 import org.tron.core.exception.jsonrpc.JsonRpcInvalidRequestException;
 import org.tron.core.exception.jsonrpc.JsonRpcMethodNotFoundException;
+import org.tron.core.exception.jsonrpc.JsonRpcPrunedHistoryException;
 import org.tron.core.exception.jsonrpc.JsonRpcTooManyResultException;
 import org.tron.core.services.NodeInfoService;
-import org.tron.core.services.http.JsonFormat;
-import org.tron.core.services.http.Util;
+import org.tron.core.services.http.servlets.JsonFormat;
+import org.tron.core.services.http.servlets.Util;
 import org.tron.core.services.jsonrpc.filters.BlockFilterAndResult;
 import org.tron.core.services.jsonrpc.filters.LogBlockQuery;
 import org.tron.core.services.jsonrpc.filters.LogFilter;
@@ -93,7 +100,7 @@ import org.tron.core.services.jsonrpc.types.TransactionReceipt.TransactionContex
 import org.tron.core.services.jsonrpc.types.TransactionResult;
 import org.tron.core.store.StorageRowStore;
 import org.tron.core.vm.program.Storage;
-import org.tron.json.JSON;
+import org.tron.json.JSONObject;
 import org.tron.program.Version;
 import org.tron.protos.Protocol.Account;
 import org.tron.protos.Protocol.Block;
@@ -101,6 +108,7 @@ import org.tron.protos.Protocol.ResourceReceipt;
 import org.tron.protos.Protocol.Transaction;
 import org.tron.protos.Protocol.Transaction.Contract.ContractType;
 import org.tron.protos.Protocol.Transaction.Result.code;
+import org.tron.protos.Protocol.Transaction.Result.contractResult;
 import org.tron.protos.Protocol.TransactionInfo;
 import org.tron.protos.contract.AssetIssueContractOuterClass.TransferAssetContract;
 import org.tron.protos.contract.BalanceContract.TransferContract;
@@ -109,7 +117,6 @@ import org.tron.protos.contract.SmartContractOuterClass.SmartContract;
 import org.tron.protos.contract.SmartContractOuterClass.SmartContract.ABI;
 import org.tron.protos.contract.SmartContractOuterClass.SmartContractDataWrapper;
 import org.tron.protos.contract.SmartContractOuterClass.TriggerSmartContract;
-
 
 @Slf4j(topic = "API")
 @Component
@@ -122,6 +129,8 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   }
 
   private static final String FILTER_NOT_FOUND = "filter not found";
+  private static final String INVALID_PARAMS = "invalid params";
+  private static final String INVALID_FILTER_REQUEST = "invalid filter request";
   public static final int EXPIRE_SECONDS = 5 * 60;
   private final int maxBlockFilterNum = Args.getInstance().getJsonRpcMaxBlockFilterNum();
   private final int maxLogFilterNum = Args.getInstance().getJsonRpcMaxLogFilterNum();
@@ -193,20 +202,50 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   private final ExecutorService sectionExecutor;
   private final NodeInfoService nodeInfoService;
   private final Wallet wallet;
-  @Autowired
-  private Manager manager;
+  private final Manager manager;
   private final String esName = "query-section";
 
   @Autowired
-  public TronJsonRpcImpl(@Autowired NodeInfoService nodeInfoService, @Autowired Wallet wallet) {
+  private FilterCapsuleQueue filterCapsuleQueue;
+  private ExecutorService filterEs;
+  private static final String filterEsName = "filter";
+  private final AtomicBoolean closed = new AtomicBoolean(false);
+
+  @Autowired
+  public TronJsonRpcImpl(NodeInfoService nodeInfoService, Wallet wallet, Manager manager) {
     this.nodeInfoService = nodeInfoService;
     this.wallet = wallet;
+    this.manager = manager;
     this.sectionExecutor = ExecutorServiceManager.newFixedThreadPool(esName, 5);
   }
 
-  @VisibleForTesting
-  public void setManager(Manager manager) {
-    this.manager = manager;
+  @PostConstruct
+  private void start() {
+    if (CommonParameter.getInstance().isJsonRpcFilterEnabled()) {
+      filterEs = ExecutorServiceManager.newSingleThreadExecutor(filterEsName, true);
+      ExecutorServiceManager.submit(filterEs, this::filterProcessLoop);
+    }
+  }
+
+  private void filterProcessLoop() {
+    while (!closed.get()) {
+      try {
+        FilterTriggerCapsule filterCapsule = filterCapsuleQueue.poll(1, TimeUnit.SECONDS);
+        if (filterCapsule instanceof LogsFilterCapsule) {
+          handleLogsFilter((LogsFilterCapsule) filterCapsule);
+        } else if (filterCapsule instanceof BlockFilterCapsule) {
+          handleBLockFilter((BlockFilterCapsule) filterCapsule);
+        } else if (filterCapsule != null) {
+          logger.warn("Unknown FilterTriggerCapsule: {}", filterCapsule.getClass().getName());
+        }
+      } catch (InterruptedException e) {
+        logger.error("FilterProcessLoop get InterruptedException, error is {}.", e.getMessage());
+        Thread.currentThread().interrupt();
+        return;
+      } catch (Throwable throwable) {
+        logger.error("Unknown throwable happened in filterProcessLoop. ", throwable);
+      }
+    }
   }
 
   @VisibleForTesting
@@ -349,7 +388,7 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
 
   @Override
   public String ethGetBlockTransactionCountByNumber(String blockNumOrTag)
-      throws JsonRpcInvalidParamsException {
+      throws JsonRpcInvalidParamsException, JsonRpcPrunedHistoryException {
     Block block = getBlockByNumOrTag(blockNumOrTag);
     if (block == null) {
       return null;
@@ -362,15 +401,27 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   @Override
   public BlockResult ethGetBlockByHash(String blockHash, Boolean fullTransactionObjects)
       throws JsonRpcInvalidParamsException {
-    final Block b = getBlockByJsonHash(blockHash);
+    byte[] hash = hashToByteArray(blockHash);
+    requireParam(fullTransactionObjects, INVALID_PARAMS);
+    final Block b = getBlockByHash(hash);
     return getBlockResult(b, fullTransactionObjects);
   }
 
   @Override
   public BlockResult ethGetBlockByNumber(String blockNumOrTag, Boolean fullTransactionObjects)
-      throws JsonRpcInvalidParamsException {
-    final Block b = getBlockByNumOrTag(blockNumOrTag);
+      throws JsonRpcInvalidParamsException, JsonRpcPrunedHistoryException {
+    Long blockNum = parseBlockSelector(blockNumOrTag);
+    requireParam(fullTransactionObjects, INVALID_PARAMS);
+    final Block b = getBlockBySelector(blockNum);
     return (b == null ? null : getBlockResult(b, fullTransactionObjects));
+  }
+
+  private static <T> T requireParam(T value, String message)
+      throws JsonRpcInvalidParamsException {
+    if (value == null) {
+      throw new JsonRpcInvalidParamsException(message);
+    }
+    return value;
   }
 
   /**
@@ -389,21 +440,86 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
     throw new JsonRpcInvalidParamsException(QUANTITY_NOT_SUPPORT_ERROR);
   }
 
-  private Block getBlockByJsonHash(String blockHash) throws JsonRpcInvalidParamsException {
-    byte[] bHash = hashToByteArray(blockHash);
-    return wallet.getBlockById(ByteString.copyFrom(bHash));
+  private HistoricalQuerySession openHistoricalQuery(HistoricalBlockSelector selector)
+      throws JsonRpcInvalidParamsException {
+    byte[] requestedHash = selector.getHash();
+    long blockNumber = -1;
+    if (requestedHash == null) {
+      String number = selector.getNumberOrTag();
+      if (JsonRpcApiUtil.isBlockTag(number)) {
+        throw new JsonRpcInvalidParamsException(TAG_NOT_SUPPORT_ERROR);
+      }
+      blockNumber = parseBlockNumber(number);
+    }
+    if (manager == null || !manager.isArchiveHistoricalQueryEnabled()) {
+      throw new JsonRpcInvalidParamsException(QUANTITY_NOT_SUPPORT_ERROR);
+    }
+    Block block;
+    if (requestedHash != null) {
+      block = wallet.getBlockById(ByteString.copyFrom(requestedHash));
+      blockNumber = block == null ? -1 : block.getBlockHeader().getRawData().getNumber();
+    } else {
+      block = wallet.getBlockByNum(blockNumber);
+    }
+    if (block == null) {
+      throw new JsonRpcInvalidParamsException(NO_BLOCK_HEADER);
+    }
+    byte[] blockHash = new BlockCapsule(block).getBlockId().getBytes();
+    if (requestedHash != null && !Arrays.equals(requestedHash, blockHash)) {
+      throw new JsonRpcInvalidParamsException("historical block hash does not match");
+    }
+    if (block.getBlockHeader().getRawData().getNumber() != blockNumber) {
+      throw new JsonRpcInvalidParamsException("historical block number does not match");
+    }
+    try {
+      // Manager validates this exact hash against canonical storage both before and after pin.
+      return manager.openArchiveHistoricalQuery(blockNumber, blockHash);
+    } catch (ItemNotFoundException | BadItemException failure) {
+      throw new JsonRpcInvalidParamsException(NO_BLOCK_HEADER, failure);
+    } catch (RuntimeException failure) {
+      throw HistoricalRpcException.from(failure);
+    }
   }
 
-  private Block getBlockByNumOrTag(String blockNumOrTag) throws JsonRpcInvalidParamsException {
+  private Block getBlockByJsonHash(String blockHash) throws JsonRpcInvalidParamsException {
+    return getBlockByHash(hashToByteArray(blockHash));
+  }
+
+  private Block getBlockByHash(byte[] blockHash) {
+    return wallet.getBlockById(ByteString.copyFrom(blockHash));
+  }
+
+  private Block getBlockByNumOrTag(String blockNumOrTag)
+      throws JsonRpcInvalidParamsException, JsonRpcPrunedHistoryException {
+    return getBlockBySelector(parseBlockSelector(blockNumOrTag));
+  }
+
+  /**
+   * Validates a block number or tag without reading a block. Returns null for "latest".
+   */
+  private Long parseBlockSelector(String blockNumOrTag) throws JsonRpcInvalidParamsException {
     if (JsonRpcApiUtil.isBlockTag(blockNumOrTag)) {
       if (LATEST_STR.equalsIgnoreCase(blockNumOrTag)) {
-        // Return the head block directly from blockStore, bypassing blockIndexStore
-        // which may not yet be written when latestBlockHeaderNumber is already updated.
-        return wallet.getNowBlock();
+        return null;
       }
-      return wallet.getBlockByNum(JsonRpcApiUtil.parseBlockTag(blockNumOrTag, wallet));
+      return JsonRpcApiUtil.parseBlockTag(blockNumOrTag, wallet);
     }
-    return wallet.getBlockByNum(parseBlockNumber(blockNumOrTag));
+    return parseBlockNumber(blockNumOrTag);
+  }
+
+  private Block getBlockBySelector(Long blockNum) throws JsonRpcPrunedHistoryException {
+    if (blockNum == null) {
+      // Return the head block directly from blockStore, bypassing blockIndexStore
+      // which may not yet be written when latestBlockHeaderNumber is already updated.
+      return wallet.getNowBlock();
+    }
+    // Reject a pruned height before touching any store, so a LiteNode pays no lookup for
+    // history it cannot serve. Genesis is exempt: a snapshot copies block 0 explicitly, and
+    // lowestBlockNum is computed from block 1 upwards, so block 0 is always retained.
+    if (blockNum > 0) {
+      JsonRpcApiUtil.checkPrunedBlockHistory(blockNum, wallet);
+    }
+    return wallet.getBlockByNum(blockNum);
   }
 
   private BlockResult getBlockResult(Block block, boolean fullTx) {
@@ -426,7 +542,12 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
       byte[] chainId = wallet.getBlockCapsuleByNum(0).getBlockId().getBytes();
       return ByteArray.toJsonHex(Arrays.copyOfRange(chainId, chainId.length - 4, chainId.length));
     } catch (Exception e) {
-      throw new JsonRpcInternalException(e.getMessage());
+      Error fatal = JsonRpcErrorResolver.findFatalCause(e);
+      if (fatal != null) {
+        throw fatal;
+      }
+      logger.debug("Chain identity lookup failed", e);
+      throw new JsonRpcInternalException("Chain identity unavailable", e);
     }
   }
 
@@ -447,20 +568,22 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   }
 
   @Override
-  public String getTrxBalance(String address, String blockNumOrTag)
+  public String getTrxBalance(String address, Object blockSelector)
       throws JsonRpcInvalidParamsException {
-    requireLatestBlockTag(blockNumOrTag);
-
-    byte[] addressData = addressCompatibleToByteArray(address);
-
-    Account account = Account.newBuilder().setAddress(ByteString.copyFrom(addressData)).build();
-    Account reply = wallet.getAccount(account);
-    long balance = 0;
-
-    if (reply != null) {
-      balance = reply.getBalance();
+    HistoricalBlockSelector selector = HistoricalBlockSelector.parse(blockSelector);
+    if (selector.isLatest()) {
+      byte[] addressData = addressCompatibleToByteArray(address);
+      Account account = Account.newBuilder().setAddress(ByteString.copyFrom(addressData)).build();
+      Account reply = wallet.getAccount(account);
+      return ByteArray.toJsonHex(reply == null ? 0 : reply.getBalance());
     }
-    return ByteArray.toJsonHex(balance);
+    try (HistoricalQuerySession session = openHistoricalQuery(selector)) {
+      byte[] addressData = addressCompatibleToByteArray(address);
+      return ByteArray.toJsonHex(session.getAccount(addressData)
+          .map(Account::getBalance).orElse(0L));
+    } catch (RuntimeException failure) {
+      throw HistoricalRpcException.from(failure);
+    }
   }
 
   private void callTriggerConstantContract(byte[] ownerAddressByte, byte[] contractAddressByte,
@@ -482,6 +605,23 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
     Transaction trx =
         wallet.triggerConstantContract(triggerContract, trxCap, trxExtBuilder, retBuilder);
 
+    trxExtBuilder.setTransaction(trx);
+    trxExtBuilder.setTxid(trxCap.getTransactionId().getByteString());
+    trxExtBuilder.setResult(retBuilder);
+    retBuilder.setResult(true).setCode(response_code.SUCCESS);
+  }
+
+  private void callTriggerHistoricalConstantContract(byte[] ownerAddressByte,
+      byte[] contractAddressByte, long value, byte[] data,
+      TransactionExtention.Builder trxExtBuilder, Return.Builder retBuilder,
+      HistoricalQuerySession session)
+      throws ContractValidateException, ContractExeException, HeaderNotFound, VMIllegalException {
+    TriggerSmartContract triggerContract = triggerCallContract(ownerAddressByte,
+        contractAddressByte, value, data, 0, null);
+    TransactionCapsule trxCap = wallet.createTransactionCapsule(triggerContract,
+        ContractType.TriggerSmartContract);
+    Transaction trx = wallet.callHistoricalConstantContract(trxCap, trxExtBuilder, retBuilder,
+        session);
     trxExtBuilder.setTransaction(trx);
     trxExtBuilder.setTxid(trxCap.getTransactionId().getByteString());
     trxExtBuilder.setResult(retBuilder);
@@ -544,19 +684,52 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   }
 
   /**
+   * Rejects a failed constant-call execution: throws code 3 with the revert payload in data
+   * for a contract revert, -32000 for any other execution failure.
+   */
+  private void requireExecutionSuccess(TransactionExtention.Builder trxExtBuilder,
+      Return.Builder retBuilder)
+      throws JsonRpcInternalException, JsonRpcExecutionRevertedException {
+    Transaction.Result txResult = trxExtBuilder.getTransaction().getRet(0);
+    if (txResult.getRet().equals(code.SUCESS)) {
+      return;
+    }
+    byte[] resData = trxExtBuilder.getConstantResult(0).toByteArray();
+    String errMsg = retBuilder.getMessage().toStringUtf8() + tryDecodeRevertReason(resData);
+    if (txResult.getContractRet() == contractResult.REVERT) {
+      throw new JsonRpcExecutionRevertedException(errMsg, ByteArray.toJsonHex(resData));
+    }
+    throw new JsonRpcInternalException(errMsg,
+        resData.length > 0 ? ByteArray.toJsonHex(resData) : null);
+  }
+
+  /**
    * @param data Hash of the method signature and encoded parameters. for example:
    * getMethodSign(methodName(uint256,uint256)) || data1 || data2
    */
   private String call(byte[] ownerAddressByte, byte[] contractAddressByte, long value,
-      byte[] data) throws JsonRpcInvalidRequestException, JsonRpcInternalException {
+      byte[] data) throws JsonRpcInvalidRequestException, JsonRpcInternalException,
+      JsonRpcExecutionRevertedException {
+    return call(ownerAddressByte, contractAddressByte, value, data, null);
+  }
+
+  private String call(byte[] ownerAddressByte, byte[] contractAddressByte, long value,
+      byte[] data, HistoricalQuerySession historicalSession)
+      throws JsonRpcInvalidRequestException, JsonRpcInternalException,
+      JsonRpcExecutionRevertedException {
 
     TransactionExtention.Builder trxExtBuilder = TransactionExtention.newBuilder();
     Return.Builder retBuilder = Return.newBuilder();
     TransactionExtention trxExt;
 
     try {
-      callTriggerConstantContract(ownerAddressByte, contractAddressByte, value, data,
-          trxExtBuilder, retBuilder);
+      if (historicalSession == null) {
+        callTriggerConstantContract(ownerAddressByte, contractAddressByte, value, data,
+            trxExtBuilder, retBuilder);
+      } else {
+        callTriggerHistoricalConstantContract(ownerAddressByte, contractAddressByte, value, data,
+            trxExtBuilder, retBuilder, historicalSession);
+      }
 
     } catch (ContractValidateException | VMIllegalException e) {
       String errString = CONTRACT_VALIDATE_ERROR;
@@ -566,6 +739,9 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
 
       throw new JsonRpcInvalidRequestException(errString);
     } catch (Exception e) {
+      if (historicalSession != null) {
+        throw HistoricalRpcException.from(e);
+      }
       String errString = JSON_ERROR;
       if (e.getMessage() != null) {
         errString = e.getMessage().replaceAll("[\"]", "'");
@@ -577,46 +753,36 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
       trxExt = trxExtBuilder.build();
     }
 
-    String result;
-    if (trxExtBuilder.getTransaction().getRet(0).getRet().equals(code.SUCESS)) {
-      List<ByteString> list = trxExt.getConstantResultList();
-      byte[] listBytes = new byte[0];
-      for (ByteString bs : list) {
-        listBytes = ByteUtil.merge(listBytes, bs.toByteArray());
-      }
-      result = ByteArray.toJsonHex(listBytes);
-    } else {
-      byte[] resData = trxExtBuilder.getConstantResult(0).toByteArray();
-      String errMsg = retBuilder.getMessage().toStringUtf8() + tryDecodeRevertReason(resData);
+    requireExecutionSuccess(trxExtBuilder, retBuilder);
 
-      if (resData.length > 0) {
-        throw new JsonRpcInternalException(errMsg, ByteArray.toJsonHex(resData));
-      } else {
-        throw new JsonRpcInternalException(errMsg);
-      }
-
+    List<ByteString> list = trxExt.getConstantResultList();
+    byte[] listBytes = new byte[0];
+    for (ByteString bs : list) {
+      listBytes = ByteUtil.merge(listBytes, bs.toByteArray());
     }
-
-    return result;
+    return ByteArray.toJsonHex(listBytes);
   }
 
   @Override
-  public String getStorageAt(String address, String storageIdx, String blockNumOrTag)
+  public String getStorageAt(String address, String storageIdx, Object blockSelector)
       throws JsonRpcInvalidParamsException {
-    requireLatestBlockTag(blockNumOrTag);
-
-    if (storageIdx == null || storageIdx.length() > MAX_STORAGE_KEY_HEX_LEN) {
-      throw new JsonRpcInvalidParamsException("invalid storage key value");
+    HistoricalBlockSelector selector = HistoricalBlockSelector.parse(blockSelector);
+    if (!selector.isLatest()) {
+      try (HistoricalQuerySession session = openHistoricalQuery(selector)) {
+        byte[] addressByte = addressCompatibleToByteArray(address);
+        DataWord index = parseStorageIndex(storageIdx);
+        if (!session.getContract(addressByte).isPresent()) {
+          return ByteArray.toJsonHex(new byte[32]);
+        }
+        byte[] value = session.storage(addressByte, index.getData()).orElse(new byte[32]);
+        return ByteArray.toJsonHex(new DataWord(value).getData());
+      } catch (RuntimeException failure) {
+        throw HistoricalRpcException.from(failure);
+      }
     }
 
     byte[] addressByte = addressCompatibleToByteArray(address);
-
-    DataWord index;
-    try {
-      index = new DataWord(ByteArray.fromHexString(storageIdx));
-    } catch (Exception e) {
-      throw new JsonRpcInvalidParamsException("invalid storage key value");
-    }
+    DataWord index = parseStorageIndex(storageIdx);
 
     // get contract from contractStore
     BytesMessage.Builder build = BytesMessage.newBuilder();
@@ -627,7 +793,8 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
     }
 
     StorageRowStore store = manager.getStorageRowStore();
-    Storage storage = new Storage(addressByte, store);
+    Storage storage = new Storage(addressByte, store,
+        manager.getDynamicPropertiesStore());
     storage.setContractVersion(smartContract.getVersion());
     storage.generateAddrHash(smartContract.getTrxHash().toByteArray());
 
@@ -635,10 +802,29 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
     return ByteArray.toJsonHex(value == null ? new byte[32] : value.getData());
   }
 
+  private DataWord parseStorageIndex(String storageIdx) throws JsonRpcInvalidParamsException {
+    if (storageIdx == null || storageIdx.length() > MAX_STORAGE_KEY_HEX_LEN) {
+      throw new JsonRpcInvalidParamsException("invalid storage key value");
+    }
+    try {
+      return new DataWord(ByteArray.fromHexString(storageIdx));
+    } catch (Exception failure) {
+      throw new JsonRpcInvalidParamsException("invalid storage key value", failure);
+    }
+  }
+
   @Override
-  public String getABIOfSmartContract(String contractAddress, String blockNumOrTag)
+  public String getABIOfSmartContract(String contractAddress, Object blockSelector)
       throws JsonRpcInvalidParamsException {
-    requireLatestBlockTag(blockNumOrTag);
+    HistoricalBlockSelector selector = HistoricalBlockSelector.parse(blockSelector);
+    if (!selector.isLatest()) {
+      try (HistoricalQuerySession session = openHistoricalQuery(selector)) {
+        byte[] addressData = addressCompatibleToByteArray(contractAddress);
+        return session.getCode(addressData).map(ByteArray::toJsonHex).orElse("0x");
+      } catch (RuntimeException failure) {
+        throw HistoricalRpcException.from(failure);
+      }
+    }
 
     byte[] addressData = addressCompatibleToByteArray(contractAddress);
 
@@ -672,7 +858,10 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
 
   @Override
   public String estimateGas(CallArguments args) throws JsonRpcInvalidRequestException,
-      JsonRpcInvalidParamsException, JsonRpcInternalException {
+      JsonRpcInvalidParamsException, JsonRpcInternalException,
+      JsonRpcExecutionRevertedException {
+    requireParam(args, INVALID_PARAMS);
+
     byte[] ownerAddress = addressCompatibleToByteArray(args.getFrom());
 
     ContractType contractType = args.getContractType(wallet);
@@ -730,25 +919,12 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
       throw new JsonRpcInternalException(errString);
     }
 
-    if (trxExtBuilder.getTransaction().getRet(0).getRet().equals(code.FAILED)) {
-      byte[] data = trxExtBuilder.getConstantResult(0).toByteArray();
-      String errMsg = retBuilder.getMessage().toStringUtf8() + tryDecodeRevertReason(data);
+    requireExecutionSuccess(trxExtBuilder, retBuilder);
 
-      if (data.length > 0) {
-        throw new JsonRpcInternalException(errMsg, ByteArray.toJsonHex(data));
-      } else {
-        throw new JsonRpcInternalException(errMsg);
-      }
-
-    } else {
-
-      if (supportEstimateEnergy) {
-        return ByteArray.toJsonHex(estimateBuilder.getEnergyRequired());
-      } else {
-        return ByteArray.toJsonHex(trxExtBuilder.getEnergyUsed());
-      }
-
+    if (supportEstimateEnergy) {
+      return ByteArray.toJsonHex(estimateBuilder.getEnergyRequired());
     }
+    return ByteArray.toJsonHex(trxExtBuilder.getEnergyUsed());
   }
 
   @Override
@@ -814,10 +990,7 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
         energyUsageTotal, wallet.getEnergyFee(blockCapsule.getTimeStamp()), wallet);
   }
 
-  private TransactionResult getTransactionByBlockAndIndex(Block block, String index)
-      throws JsonRpcInvalidParamsException {
-    int txIndex = parseTxIndex(index);
-
+  private TransactionResult getTransactionByBlockAndIndex(Block block, int txIndex) {
     if (txIndex < 0 || txIndex >= block.getTransactionsCount()) {
       return null;
     }
@@ -833,24 +1006,26 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   @Override
   public TransactionResult getTransactionByBlockHashAndIndex(String blockHash, String index)
       throws JsonRpcInvalidParamsException {
+    int txIndex = parseTxIndex(index);
     final Block block = getBlockByJsonHash(blockHash);
 
     if (block == null) {
       return null;
     }
 
-    return getTransactionByBlockAndIndex(block, index);
+    return getTransactionByBlockAndIndex(block, txIndex);
   }
 
   @Override
   public TransactionResult getTransactionByBlockNumberAndIndex(String blockNumOrTag, String index)
-      throws JsonRpcInvalidParamsException {
+      throws JsonRpcInvalidParamsException, JsonRpcPrunedHistoryException {
+    int txIndex = parseTxIndex(index);
     Block block = getBlockByNumOrTag(blockNumOrTag);
     if (block == null) {
       return null;
     }
 
-    return getTransactionByBlockAndIndex(block, index);
+    return getTransactionByBlockAndIndex(block, txIndex);
   }
 
   /**
@@ -925,11 +1100,13 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
    * @return List of TransactionReceipt objects for all transactions in the block,
    * null if block not found
    * @throws JsonRpcInvalidParamsException if the parameter format is invalid
+   * @throws JsonRpcPrunedHistoryException if the node does not have the block's receipts
    * @throws JsonRpcInternalException if there's an internal error
    */
   @Override
   public List<TransactionReceipt> getBlockReceipts(String blockNumOrHashOrTag)
-      throws JsonRpcInvalidParamsException, JsonRpcInternalException {
+      throws JsonRpcInvalidParamsException, JsonRpcInternalException,
+      JsonRpcPrunedHistoryException {
 
     Block block = null;
 
@@ -940,13 +1117,15 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
       block = getBlockByNumOrTag(blockNumOrHashOrTag);
     }
 
-    // block receipts not available: block is genesis, not produced yet, or pruned in light node
+    // block receipts not available: block is genesis, not produced yet, or unknown hash
     if (block == null || block.getBlockHeader().getRawData().getNumber() == 0) {
       return null;
     }
 
     BlockCapsule blockCapsule = new BlockCapsule(block);
     long blockNum = blockCapsule.getNum();
+    // below the lowest receipt block the body exists but the receipts do not — 4444, not -32000
+    JsonRpcApiUtil.checkPrunedReceiptHistory(blockNum, wallet);
     TransactionInfoList transactionInfoList = wallet.getTransactionInfoByBlockNum(blockNum);
 
     // energy price at the block timestamp
@@ -1000,54 +1179,25 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   @Override
   public String getCall(CallArguments transactionCall, Object blockParamObj)
       throws JsonRpcInvalidParamsException, JsonRpcInvalidRequestException,
-      JsonRpcInternalException {
+      JsonRpcInternalException, JsonRpcExecutionRevertedException {
+    requireParam(transactionCall, INVALID_PARAMS);
 
-    String blockNumOrTag;
-    if (blockParamObj instanceof HashMap) {
-      HashMap<String, String> paramMap;
-      paramMap = (HashMap<String, String>) blockParamObj;
-
-      if (paramMap.containsKey("blockNumber")) {
-        try {
-          blockNumOrTag = paramMap.get("blockNumber");
-        } catch (ClassCastException e) {
-          throw new JsonRpcInvalidParamsException(JSON_ERROR);
-        }
-
-        long blockNumber = parseBlockNumber(blockNumOrTag);
-
-        if (wallet.getBlockByNum(blockNumber) == null) {
-          throw new JsonRpcInternalException(NO_BLOCK_HEADER);
-        }
-
-      } else if (paramMap.containsKey("blockHash")) {
-        try {
-          blockNumOrTag = paramMap.get("blockHash");
-        } catch (ClassCastException e) {
-          throw new JsonRpcInvalidParamsException(JSON_ERROR);
-        }
-
-        if (getBlockByJsonHash(blockNumOrTag) == null) {
-          throw new JsonRpcInternalException(NO_BLOCK_HEADER_BY_HASH);
-        }
-      } else {
-        throw new JsonRpcInvalidRequestException(JSON_ERROR);
-      }
-
-      blockNumOrTag = LATEST_STR;
-    } else if (blockParamObj instanceof String) {
-      blockNumOrTag = (String) blockParamObj;
-    } else {
-      throw new JsonRpcInvalidRequestException(JSON_ERROR);
+    HistoricalBlockSelector selector = HistoricalBlockSelector.parse(blockParamObj);
+    if (selector.isLatest()) {
+      return call(addressCompatibleToByteArray(transactionCall.getFrom()),
+          addressCompatibleToByteArray(transactionCall.getTo()), transactionCall.parseValue(),
+          ByteArray.fromHexString(transactionCall.resolveData()));
     }
-
-    requireLatestBlockTag(blockNumOrTag);
-
-    byte[] addressData = addressCompatibleToByteArray(transactionCall.getFrom());
-    byte[] contractAddressData = addressCompatibleToByteArray(transactionCall.getTo());
-
-    return call(addressData, contractAddressData, transactionCall.parseValue(),
-        ByteArray.fromHexString(transactionCall.resolveData()));
+    try (HistoricalQuerySession session = openHistoricalQuery(selector)) {
+      return call(addressCompatibleToByteArray(transactionCall.getFrom()),
+          addressCompatibleToByteArray(transactionCall.getTo()), transactionCall.parseValue(),
+          ByteArray.fromHexString(transactionCall.resolveData()), session);
+    } catch (JsonRpcInvalidParamsException | JsonRpcInvalidRequestException
+        | JsonRpcInternalException failure) {
+      throw failure;
+    } catch (RuntimeException failure) {
+      throw HistoricalRpcException.from(failure);
+    }
   }
 
   @Override
@@ -1162,6 +1312,9 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
           ByteString.copyFrom(ByteArray.fromHexString(args.resolveData())));
 
       if (StringUtils.isNotEmpty(args.getName())) {
+        if (JsonFormat.hasUnpairedSurrogate(args.getName())) {
+          throw new JsonRpcInvalidParamsException("invalid name");
+        }
         smartBuilder.setName(args.getName());
       }
 
@@ -1177,7 +1330,8 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
       tx = setTransactionPermissionId(args.getPermissionId(), txBuilder.build());
 
       TransactionJson transactionJson = new TransactionJson();
-      transactionJson.setTransaction(JSON.parseObject(Util.printCreateTransaction(tx, false)));
+      transactionJson.setTransaction(
+          JSONObject.outboundParseObject(Util.printCreateTransaction(tx, false)));
 
       return transactionJson;
     } catch (JsonRpcInvalidParamsException e) {
@@ -1244,7 +1398,7 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
     String jsonString = Util.printTransaction(trxExtBuilder.build().getTransaction(),
         args.isVisible());
     TransactionJson transactionJson = new TransactionJson();
-    transactionJson.setTransaction(JSON.parseObject(jsonString));
+    transactionJson.setTransaction(JSONObject.outboundParseObject(jsonString));
 
     return transactionJson;
   }
@@ -1260,8 +1414,8 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
       tx = setTransactionExtraData(args.getExtraData(), tx, args.isVisible());
 
       TransactionJson transactionJson = new TransactionJson();
-      transactionJson
-          .setTransaction(JSON.parseObject(Util.printCreateTransaction(tx, args.isVisible())));
+      transactionJson.setTransaction(
+          JSONObject.outboundParseObject(Util.printCreateTransaction(tx, args.isVisible())));
 
       return transactionJson;
     } catch (ContractValidateException e) {
@@ -1332,6 +1486,8 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
               getSource().toString());
       throw new JsonRpcMethodNotFoundException(msg);
     }
+
+    requireParam(args, INVALID_PARAMS);
 
     byte[] fromAddressData;
     try {
@@ -1438,8 +1594,11 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
 
   @Override
   public String newFilter(FilterRequest fr) throws JsonRpcInvalidParamsException,
-      JsonRpcMethodNotFoundException, JsonRpcExceedLimitException {
+      JsonRpcMethodNotFoundException, JsonRpcExceedLimitException,
+      JsonRpcPrunedHistoryException {
     disableInPBFT("eth_newFilter");
+
+    requireParam(fr, INVALID_FILTER_REQUEST);
 
     // not supports finalized as block parameter
     if (FINALIZED_STR.equalsIgnoreCase(fr.getFromBlock())
@@ -1488,9 +1647,11 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   }
 
   @Override
-  public boolean uninstallFilter(String filterId) throws ItemNotFoundException,
+  public boolean uninstallFilter(String filterId) throws JsonRpcInvalidParamsException,
       JsonRpcMethodNotFoundException {
     disableInPBFT("eth_uninstallFilter");
+
+    requireParam(filterId, INVALID_PARAMS);
 
     Map<String, BlockFilterAndResult> blockFilter2Result;
     Map<String, LogFilterAndResult> eventFilter2Result;
@@ -1503,21 +1664,18 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
     }
 
     filterId = ByteArray.fromHex(filterId);
-    if (eventFilter2Result.containsKey(filterId)) {
-      eventFilter2Result.remove(filterId);
-    } else if (blockFilter2Result.containsKey(filterId)) {
-      blockFilter2Result.remove(filterId);
-    } else {
-      throw new ItemNotFoundException(FILTER_NOT_FOUND);
+    if (eventFilter2Result.remove(filterId) != null) {
+      return true;
     }
-
-    return true;
+    return blockFilter2Result.remove(filterId) != null;
   }
 
   @Override
   public Object[] getFilterChanges(String filterId) throws ItemNotFoundException,
-      JsonRpcMethodNotFoundException {
+      JsonRpcInvalidParamsException, JsonRpcMethodNotFoundException {
     disableInPBFT("eth_getFilterChanges");
+
+    requireParam(filterId, INVALID_PARAMS);
 
     Map<String, BlockFilterAndResult> blockFilter2Result;
     Map<String, LogFilterAndResult> eventFilter2Result;
@@ -1537,8 +1695,11 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   @Override
   public LogFilterElement[] getLogs(FilterRequest fr) throws JsonRpcInvalidParamsException,
       ExecutionException, InterruptedException, BadItemException, ItemNotFoundException,
-      JsonRpcMethodNotFoundException, JsonRpcTooManyResultException {
+      JsonRpcMethodNotFoundException, JsonRpcTooManyResultException,
+      JsonRpcPrunedHistoryException {
     disableInPBFT("eth_getLogs");
+
+    requireParam(fr, INVALID_FILTER_REQUEST);
 
     long currentMaxBlockNum = wallet.getNowBlock().getBlockHeader().getRawData().getNumber();
     //convert FilterRequest to LogFilterWrapper
@@ -1553,6 +1714,8 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
       InterruptedException, BadItemException, ItemNotFoundException,
       JsonRpcMethodNotFoundException, JsonRpcTooManyResultException {
     disableInPBFT("eth_getFilterLogs");
+
+    requireParam(filterId, INVALID_PARAMS);
 
     Map<String, LogFilterAndResult> eventFilter2Result;
     if (getSource() == RequestSource.FULLNODE) {
@@ -1613,7 +1776,17 @@ public class TronJsonRpcImpl implements TronJsonRpc, Closeable {
   }
 
   @Override
-  public void close() throws IOException {
+  public void close() {
+    if (!closed.compareAndSet(false, true)) {
+      return;
+    }
+    // The consumer loop submits to logsFilterPool (over-threshold path), so it must
+    // terminate before the pool shuts down, even if the closing thread is interrupted.
+    ExecutorServiceManager.shutdownAndAwaitTermination(filterEs, filterEsName);
+    if (filterEs != null && !filterEs.isTerminated()
+        && !Uninterruptibles.awaitTerminationUninterruptibly(filterEs, 2, TimeUnit.SECONDS)) {
+      logger.warn("Pool {} did not terminate before logs-filter-pool shutdown", filterEsName);
+    }
     ExecutorServiceManager.shutdownAndAwaitTermination(logsFilterPool, "logs-filter-pool");
     logElementCache.invalidateAll();
     blockHashCache.invalidateAll();

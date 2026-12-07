@@ -13,7 +13,6 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.tron.common.utils.ByteUtil;
-import org.tron.common.utils.Pair;
 import org.tron.core.capsule.utils.MarketUtils;
 import org.tron.core.db2.common.IRevokingDB;
 import org.tron.core.db2.common.LevelDB;
@@ -36,6 +35,7 @@ public class Chainbase implements IRevokingDB {
   private ThreadLocal<Cursor> cursor = new ThreadLocal<>();
   private ThreadLocal<Long> offset = new ThreadLocal<>();
   private Snapshot head;
+  private String registrationSource = Chainbase.class.getName();
 
   public Chainbase(Snapshot head) {
     this.head = head;
@@ -45,6 +45,14 @@ public class Chainbase implements IRevokingDB {
 
   public String getDbName() {
     return head.getDbName();
+  }
+
+  public String getRegistrationSource() {
+    return registrationSource;
+  }
+
+  public void setRegistrationSource(String registrationSource) {
+    this.registrationSource = registrationSource;
   }
 
   @Override

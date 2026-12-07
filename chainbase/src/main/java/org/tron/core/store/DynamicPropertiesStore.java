@@ -8,26 +8,89 @@ import static org.tron.core.config.Parameter.ChainConstant.DELEGATE_PERIOD;
 
 import com.google.protobuf.ByteString;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
+import java.util.function.LongSupplier;
 import java.util.stream.IntStream;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
-import org.joda.time.DateTime;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.tron.common.parameter.CommonParameter;
 import org.tron.common.utils.ByteArray;
 import org.tron.common.utils.Sha256Hash;
+import org.tron.common.utils.Time;
 import org.tron.core.capsule.BytesCapsule;
 import org.tron.core.config.Parameter.ChainConstant;
 import org.tron.core.db.TronStoreWithRevoking;
+import org.tron.core.db2.core.OutOfBlockWriteGuard;
 import org.tron.core.exception.BadItemException;
 import org.tron.core.exception.ItemNotFoundException;
 
 @Slf4j(topic = "DB")
 @Component
 public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> {
+
+  private static final Map<String, LongSupplier> LONG_PROPERTY_DEFAULTS =
+      createLongPropertyDefaults();
+
+  private static Map<String, LongSupplier> createLongPropertyDefaults() {
+    // Keep this registry aligned with every typed long getter below that uses Optional.orElse.
+    Map<String, LongSupplier> defaults = new LinkedHashMap<>();
+    defaults.put("WITNESS_127_PAY_PER_BLOCK", () -> 16_000_000L);
+    defaults.put("CURRENT_CYCLE_NUMBER", () -> 0L);
+    defaults.put("ALLOW_TVM_SHANGHAI",
+        () -> CommonParameter.getInstance().getAllowTvmShangHai());
+    defaults.put("ALLOW_CANCEL_ALL_UNFREEZE_V2",
+        () -> CommonParameter.getInstance().getAllowCancelAllUnfreezeV2());
+    defaults.put("MAX_DELEGATE_LOCK_PERIOD",
+        () -> DELEGATE_PERIOD / BLOCK_PRODUCED_INTERVAL);
+    defaults.put("ALLOW_OLD_REWARD_OPT",
+        () -> CommonParameter.getInstance().getAllowOldRewardOpt());
+    defaults.put("ALLOW_ENERGY_ADJUSTMENT",
+        () -> CommonParameter.getInstance().getAllowEnergyAdjustment());
+    defaults.put("MAX_CREATE_ACCOUNT_TX_SIZE",
+        () -> CommonParameter.getInstance().getMaxCreateAccountTxSize());
+    defaults.put("ALLOW_STRICT_MATH",
+        () -> CommonParameter.getInstance().getAllowStrictMath());
+    defaults.put("CONSENSUS_LOGIC_OPTIMIZATION",
+        () -> CommonParameter.getInstance().getConsensusLogicOptimization());
+    defaults.put("ALLOW_TVM_CANCUN",
+        () -> CommonParameter.getInstance().getAllowTvmCancun());
+    defaults.put("ALLOW_TVM_BLOB",
+        () -> CommonParameter.getInstance().getAllowTvmBlob());
+    defaults.put("ALLOW_TVM_SELFDESTRUCT_RESTRICTION", () -> 0L);
+    defaults.put("PROPOSAL_EXPIRE_TIME",
+        () -> CommonParameter.getInstance().getProposalExpireTime());
+    defaults.put("ALLOW_TVM_OSAKA", () -> 0L);
+    defaults.put("ALLOW_TVM_PRAGUE", () -> 0L);
+    defaults.put("BLOCK_HASH_HISTORY_INSTALLED", () -> 0L);
+    defaults.put("ALLOW_HARDEN_RESOURCE_CALCULATION", () -> 0L);
+    defaults.put("ALLOW_HARDEN_EXCHANGE_CALCULATION", () -> 0L);
+    defaults.put("ALLOW_OPTIMIZE_TVM_STORAGE", () -> 0L);
+    defaults.put("ALLOW_OPTIMIZE_TVM_STORAGE_KEY", () -> 0L);
+    defaults.put("TURKISH_KEY_MIGRATION_DONE", () -> 0L);
+    return Collections.unmodifiableMap(defaults);
+  }
+
+  /**
+   * Resolves the missing-key defaults defined by the typed long getters in this Store.
+   * Existing values always remain authoritative; callers use this map only for an absent key.
+   */
+  public static Long getLongPropertyDefault(String key) {
+    LongSupplier supplier = LONG_PROPERTY_DEFAULTS.get(key);
+    return supplier == null ? null : supplier.getAsLong();
+  }
+
+  /** Returns a resolved, immutable snapshot for auditing and completeness tests. */
+  public static Map<String, Long> getLongPropertyDefaults() {
+    Map<String, Long> resolved = new LinkedHashMap<>();
+    LONG_PROPERTY_DEFAULTS.forEach((key, supplier) -> resolved.put(key, supplier.getAsLong()));
+    return Collections.unmodifiableMap(resolved);
+  }
 
   private static final byte[] LATEST_BLOCK_HEADER_TIMESTAMP = "latest_block_header_timestamp"
       .getBytes();
@@ -181,7 +244,6 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
   private static final byte[] ALLOW_ASSET_OPTIMIZATION =
       "ALLOW_ASSET_OPTIMIZATION".getBytes();
 
-
   private static final byte[] ENERGY_PRICE_HISTORY = "ENERGY_PRICE_HISTORY".getBytes();
   private static final byte[] ENERGY_PRICE_HISTORY_DONE = "ENERGY_PRICE_HISTORY_DONE".getBytes();
   private static final byte[] BANDWIDTH_PRICE_HISTORY = "BANDWIDTH_PRICE_HISTORY".getBytes();
@@ -255,13 +317,61 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
   private static final byte[] ALLOW_HARDEN_EXCHANGE_CALCULATION =
       "ALLOW_HARDEN_EXCHANGE_CALCULATION".getBytes();
 
+  private static final byte[] ALLOW_STRICT_ECDSA_VALIDATION =
+      "ALLOW_STRICT_ECDSA_VALIDATION".getBytes();
+
+  private static final byte[] CLOSE_EXCHANGE = "CLOSE_EXCHANGE".getBytes();
+
   private static final byte[] TURKISH_KEY_MIGRATION_DONE =
       "TURKISH_KEY_MIGRATION_DONE".getBytes();
+
+  /**
+   * Design v2 ch02 §3.11.3 (WP-02-12, X2-08): on a node with a Common baseline the defaults below
+   * are registered as one intent instead of being written here, at Spring construction, before
+   * Common startup recovery. {@code Manager} applies it inside the maintenance layer, against the
+   * recovered state, so a key the WAL rolls forward is never shadowed by a default computed from
+   * the pre-recovery state. In every other case the constructor writes them as upstream (D3).
+   */
+  private volatile boolean constructorDefaultsDeferred;
+
+  private static final byte[] ALLOW_OPTIMIZE_TVM_STORAGE = "ALLOW_OPTIMIZE_TVM_STORAGE".getBytes();
+  private static final byte[] ALLOW_OPTIMIZE_TVM_STORAGE_KEY =
+      "ALLOW_OPTIMIZE_TVM_STORAGE_KEY".getBytes();
+
+  private static final byte[] ALLOW_TVM_VOTE_POWER_OPTIMIZATION =
+      "ALLOW_TVM_VOTE_POWER_OPTIMIZATION".getBytes();
+
+  private static final byte[] ALLOW_TVM_RESOURCE_OPTIMIZATION =
+      "ALLOW_TVM_RESOURCE_OPTIMIZATION".getBytes();
 
   @Autowired
   private DynamicPropertiesStore(@Value("properties") String dbName) {
     super(dbName);
+    if (OutOfBlockWriteGuard.defersConstructorDefaults()) {
+      constructorDefaultsDeferred = true;
+      return;
+    }
+    applyConstructorDefaults();
+  }
 
+  public boolean isConstructorDefaultsDeferred() {
+    return constructorDefaultsDeferred;
+  }
+
+  /**
+   * Applies the registered default intent once (no-op when none is registered): every key that
+   * is still missing in the visible state gets its default, computed from that same state.
+   */
+  public synchronized void applyDeferredConstructorDefaults() {
+    if (!constructorDefaultsDeferred) {
+      return;
+    }
+    constructorDefaultsDeferred = false;
+    applyConstructorDefaults();
+  }
+
+  /** The upstream constructor defaults; each writes only when its key is missing. */
+  private void applyConstructorDefaults() {
     try {
       this.getTotalSignNum();
     } catch (IllegalArgumentException e) {
@@ -1628,6 +1738,18 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
             () -> new IllegalArgumentException("not found EXCHANGE_CREATE_FEE"));
   }
 
+  public void saveCloseExchange(int level) {
+    this.put(CLOSE_EXCHANGE, new BytesCapsule(ByteArray.fromLong(level)));
+  }
+
+  public int getCloseExchange() {
+    return Optional.ofNullable(getUnchecked(CLOSE_EXCHANGE))
+        .map(BytesCapsule::getData)
+        .map(ByteArray::toLong)
+        .orElse(0L)
+        .intValue();
+  }
+
   public void saveExchangeBalanceLimit(long limit) {
     this.put(EXCHANGE_BALANCE_LIMIT,
         new BytesCapsule(ByteArray.fromLong(limit)));
@@ -1696,7 +1818,6 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
         .orElseThrow(
             () -> new IllegalArgumentException("not found MARKET_QUANTITY_LIMIT"));
   }
-
 
   public boolean supportTransactionFeePool() {
     return getAllowTransactionFeePool() == 1L;
@@ -2032,7 +2153,6 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
     return getAllowCreationOfContracts() == 1L;
   }
 
-
   public void saveAllowShieldedTransaction(long allowShieldedTransaction) {
     this.put(DynamicPropertiesStore.ALLOW_SHIELDED_TRANSACTION,
         new BytesCapsule(ByteArray.fromLong(allowShieldedTransaction)));
@@ -2186,6 +2306,21 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
     return -1;
   }
 
+  /**
+   * Gets the latest block hash from the persistent Snapshot root, excluding reversible layers.
+   */
+  public Sha256Hash getLatestBlockHeaderHashFromDB() {
+    try {
+      byte[] blockHash = Optional.ofNullable(getFromRoot(LATEST_BLOCK_HEADER_HASH))
+          .map(BytesCapsule::getData)
+          .orElseThrow(() -> new IllegalArgumentException("not found block hash"));
+      return Sha256Hash.wrap(blockHash);
+    } catch (ItemNotFoundException | BadItemException | IllegalArgumentException e) {
+      logger.error("Get header hash from DB, {}.", e.getMessage());
+    }
+    return null;
+  }
+
   public int getStateFlag() {
     return Optional.ofNullable(getUnchecked(STATE_FLAG))
         .map(BytesCapsule::getData)
@@ -2261,8 +2396,8 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
     logger.info(
         "Do update nextMaintenanceTime, currentMaintenanceTime: {}, blockTime: {}, "
             + "nextMaintenanceTime: {}.",
-        new DateTime(currentMaintenanceTime), new DateTime(blockTime),
-        new DateTime(nextMaintenanceTime)
+        Time.getIsoTimeString(currentMaintenanceTime), Time.getIsoTimeString(blockTime),
+        Time.getIsoTimeString(nextMaintenanceTime)
     );
   }
 
@@ -2972,7 +3107,6 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
         .orElse(CommonParameter.getInstance().getAllowTvmBlob());
   }
 
-
   public long getAllowTvmSelfdestructRestriction() {
     return Optional.ofNullable(getUnchecked(ALLOW_TVM_SELFDESTRUCT_RESTRICTION))
         .map(BytesCapsule::getData)
@@ -3071,6 +3205,21 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
     return getAllowHardenExchangeCalculation() == 1L;
   }
 
+  public long getAllowStrictEcdsaValidation() {
+    return Optional.ofNullable(getUnchecked(ALLOW_STRICT_ECDSA_VALIDATION))
+        .map(BytesCapsule::getData)
+        .map(ByteArray::toLong)
+        .orElse(0L);
+  }
+
+  public void saveAllowStrictEcdsaValidation(long value) {
+    this.put(ALLOW_STRICT_ECDSA_VALIDATION, new BytesCapsule(ByteArray.fromLong(value)));
+  }
+
+  public boolean allowStrictEcdsaValidation() {
+    return getAllowStrictEcdsaValidation() == 1L;
+  }
+
   public void saveTurkishKeyMigrationDone(long num) {
     this.put(TURKISH_KEY_MIGRATION_DONE,
         new BytesCapsule(ByteArray.fromLong(num)));
@@ -3081,6 +3230,70 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
         .map(BytesCapsule::getData)
         .map(ByteArray::toLong)
         .orElse(0L);
+  }
+
+  public long getAllowOptimizeTvmStorage() {
+    return Optional.ofNullable(getUnchecked(ALLOW_OPTIMIZE_TVM_STORAGE))
+        .map(BytesCapsule::getData)
+        .map(ByteArray::toLong)
+        .orElse(0L);
+  }
+
+  public void saveAllowOptimizeTvmStorage(long value) {
+    this.put(ALLOW_OPTIMIZE_TVM_STORAGE, new BytesCapsule(ByteArray.fromLong(value)));
+  }
+
+  public boolean allowOptimizeTvmStorage() {
+    return getAllowOptimizeTvmStorage() == 1L;
+  }
+
+  public long getAllowOptimizeTvmStorageKey() {
+    return Optional.ofNullable(getUnchecked(ALLOW_OPTIMIZE_TVM_STORAGE_KEY))
+        .map(BytesCapsule::getData)
+        .map(ByteArray::toLong)
+        .orElse(0L);
+  }
+
+  public void saveAllowOptimizeTvmStorageKey(long value) {
+    this.put(ALLOW_OPTIMIZE_TVM_STORAGE_KEY, new BytesCapsule(ByteArray.fromLong(value)));
+  }
+
+  public boolean allowOptimizeTvmStorageKey() {
+    return getAllowOptimizeTvmStorageKey() == 1L;
+  }
+
+  public long getAllowTvmVotePowerOptimization() {
+    return Optional.ofNullable(getUnchecked(ALLOW_TVM_VOTE_POWER_OPTIMIZATION))
+        .map(BytesCapsule::getData)
+        .map(ByteArray::toLong)
+        .orElse(0L);
+  }
+
+  public void saveAllowTvmVotePowerOptimization(long value) {
+    this.put(ALLOW_TVM_VOTE_POWER_OPTIMIZATION, new BytesCapsule(ByteArray.fromLong(value)));
+  }
+
+  public boolean allowTvmVotePowerOptimization() {
+    return getAllowTvmVotePowerOptimization() == 1L;
+  }
+
+  public long getAllowTvmResourceOptimization() {
+    return Optional.ofNullable(getUnchecked(ALLOW_TVM_RESOURCE_OPTIMIZATION))
+        .map(BytesCapsule::getData)
+        .map(ByteArray::toLong)
+        .orElse(0L);
+  }
+
+  public void saveAllowTvmResourceOptimization(long value) {
+    this.put(ALLOW_TVM_RESOURCE_OPTIMIZATION, new BytesCapsule(ByteArray.fromLong(value)));
+  }
+
+  public boolean allowTvmResourceOptimization() {
+    return getAllowTvmResourceOptimization() == 1L;
+  }
+
+  public boolean allowTvmStorageOptimization() {
+    return allowOptimizeTvmStorage() || allowOptimizeTvmStorageKey();
   }
 
   private static class DynamicResourceProperties {

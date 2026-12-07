@@ -20,6 +20,7 @@ package org.tron.common.crypto.zksnark;
 import static org.tron.common.crypto.zksnark.Params.B_Fp2;
 import static org.tron.common.crypto.zksnark.Params.PAIRING_FINAL_EXPONENT_Z;
 import static org.tron.common.crypto.zksnark.Params.TWIST;
+import static org.tron.common.crypto.zksnark.Params._2_INV;
 
 import java.math.BigInteger;
 import java.util.ArrayList;
@@ -37,7 +38,7 @@ import java.util.List;
  * success, 0 as fail <br/> <br/>
  *
  * Usage: <ul> <li>add pairs sequentially with {@link #addPair(BN128G1, BN128G2)}</li> <li>run check
- * with {@link #run()} after all paris have been added</li> <li>get result with {@link
+ * with {@link #run(long)} after all paris have been added</li> <li>get result with {@link
  * #result()}</li> </ul>
  *
  * Arithmetic has been ported from <a href="https://github.com/scipr-lab/libff/blob/master/libff/algebra/curves/alt_bn128/alt_bn128_pairing.cpp">libff</a>
@@ -162,13 +163,13 @@ public class PairingCheck {
 
     Fp2 x = g2.x, y = g2.y, z = g2.z;
 
-    Fp2 a = Fp._2_INV.mul(x.mul(y));            // a = x * y / 2
+    Fp2 a = _2_INV.mul(x.mul(y));               // a = x * y / 2
     Fp2 b = y.squared();                        // b = y^2
     Fp2 c = z.squared();                        // c = z^2
     Fp2 d = c.add(c).add(c);                    // d = 3 * c
     Fp2 e = B_Fp2.mul(d);                       // e = twist_b * d
     Fp2 f = e.add(e).add(e);                    // f = 3 * e
-    Fp2 g = Fp._2_INV.mul(b.add(f));            // g = (b + f) / 2
+    Fp2 g = _2_INV.mul(b.add(f));               // g = (b + f) / 2
     Fp2 h = y.add(z).squared().sub(b.add(c));   // h = (y + z)^2 - (b + c)
     Fp2 i = e.sub(b);                           // i = e - b
     Fp2 j = x.squared();                        // j = x^2
@@ -228,7 +229,7 @@ public class PairingCheck {
     pairs.add(Pair.of(g1, g2));
   }
 
-  public void run() {
+  public boolean run(long vmShouldEndInNs) {
 
     for (Pair pair : pairs) {
 
@@ -238,10 +239,16 @@ public class PairingCheck {
       {
         product = product.mul(miller);
       }
+
+      if (vmShouldEndInNs < System.nanoTime()) {
+        return false;
+      }
     }
 
     // finalize
     product = finalExponentiation(product);
+
+    return vmShouldEndInNs >= System.nanoTime();
   }
 
   public int result() {

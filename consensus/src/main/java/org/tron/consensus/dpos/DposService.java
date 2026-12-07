@@ -6,7 +6,6 @@ import static org.tron.core.config.Parameter.ChainConstant.SOLIDIFIED_THRESHOLD;
 
 import com.google.protobuf.ByteString;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -14,12 +13,12 @@ import java.util.stream.Collectors;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
-import org.joda.time.DateTime;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.tron.common.args.GenesisBlock;
 import org.tron.common.parameter.CommonParameter;
 import org.tron.common.utils.ByteArray;
+import org.tron.common.utils.Time;
 import org.tron.consensus.ConsensusDelegate;
 import org.tron.consensus.base.BlockHandle;
 import org.tron.consensus.base.ConsensusInterface;
@@ -84,6 +83,17 @@ public class DposService implements ConsensusInterface {
     stateManager.setDposService(this);
     maintenanceManager.setDposService(this);
 
+    initGenesisSchedule();
+    maintenanceManager.init();
+    dposTask.init();
+  }
+
+  /**
+   * The genesis witness schedule (head 0 only): active witnesses and their {@code isJobs} flag.
+   * Deterministic from the genesis state and idempotent, so a node that writes it earlier at
+   * startup (State Archive, design v2 ch02 §3.11) sees identical restatements here.
+   */
+  public void initGenesisSchedule() {
     if (consensusDelegate.getLatestBlockHeaderNumber() == 0) {
       List<ByteString> witnesses = new ArrayList<>();
       consensusDelegate.getAllWitnesses().forEach(witnessCapsule ->
@@ -96,8 +106,6 @@ public class DposService implements ConsensusInterface {
         consensusDelegate.saveWitness(witnessCapsule);
       });
     }
-    maintenanceManager.init();
-    dposTask.init();
   }
 
   @Override
@@ -134,14 +142,14 @@ public class DposService implements ConsensusInterface {
     if (slot == 0
       && consensusDelegate.getDynamicPropertiesStore().allowConsensusLogicOptimization()) {
       logger.warn("ValidBlock failed: slot error, witness: {}, timeStamp: {}",
-        ByteArray.toHexString(witnessAddress.toByteArray()), new DateTime(timeStamp));
+        ByteArray.toHexString(witnessAddress.toByteArray()), Time.getIsoTimeString(timeStamp));
       return false;
     }
     final ByteString scheduledWitness = dposSlot.getScheduledWitness(slot);
     if (!scheduledWitness.equals(witnessAddress)) {
       logger.warn("ValidBlock failed: sWitness: {}, bWitness: {}, bTimeStamp: {}, slot: {}",
           ByteArray.toHexString(scheduledWitness.toByteArray()),
-          ByteArray.toHexString(witnessAddress.toByteArray()), new DateTime(timeStamp), slot);
+          ByteArray.toHexString(witnessAddress.toByteArray()), Time.getIsoTimeString(timeStamp), slot);
       return false;
     }
 
