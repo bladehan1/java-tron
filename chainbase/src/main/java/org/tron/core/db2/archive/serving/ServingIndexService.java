@@ -502,7 +502,7 @@ public final class ServingIndexService implements AutoCloseable {
     long start = history.getHistoryStartBlock();
     Path directory = servingRoot.resolve(ServingIndexStore.DIRECTORY);
     ServingIndexStore opened = ServingIndexStore.open(directory, engine, start,
-        history.getBaselineParentHash(), w >= start, clock.getAsLong());
+        history.getBaselineParentHash(), w >= start, clock.getAsLong(), this::requireOpen);
     opened.setFlushFaultHook(new ServingIndexStore.FlushFaultHook() {
       @Override
       public void afterDataBatch(int index) throws IOException {
@@ -520,6 +520,15 @@ public final class ServingIndexService implements AutoCloseable {
             "Serving hash(I) differs from History at " + i);
       }
       recoverPendingFlush(opened, history, w);
+      if (opened.isRebuildInProgress() && opened.indexedThrough() == w) {
+        requireOpen();
+        // Rebuild completion remains local to the derived index.
+        opened.clearRebuildFlag();
+      }
+      synchronized (viewMonitor) {
+        requireOpen();
+        store = opened;
+      }
     } catch (IOException | RuntimeException | Error failure) {
       // The writer is not installed yet, so later cleanup has no reference to it. Close it for
       // every failure type, including an Error from replay or parallel preparation.
@@ -530,18 +539,11 @@ public final class ServingIndexService implements AutoCloseable {
       }
       throw failure;
     }
-    store = opened;
     handleSeq++;
     lastW = w;
     backoffMillis = 0;
     if (store.isRebuildInProgress()) {
-      if (store.indexedThrough() == w) {
-        store.clearRebuildFlag();
-        // Rebuild completion remains local to the derived index.
-        transition(ServingState.LIVE, w);
-      } else {
-        transition(ServingState.REBUILDING, w);
-      }
+      transition(ServingState.REBUILDING, w);
     } else {
       transition(store.indexedThrough() == w ? ServingState.LIVE : ServingState.BULK_CATCH_UP,
           w);

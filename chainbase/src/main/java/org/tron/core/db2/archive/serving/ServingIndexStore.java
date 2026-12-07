@@ -97,6 +97,13 @@ final class ServingIndexStore implements Closeable {
   static ServingIndexStore open(Path directory, Engine engine, long historyStartBlock,
       byte[] baselineParentHash, boolean markRebuildOnInit, long nowMillis)
       throws IOException {
+    return open(directory, engine, historyStartBlock, baselineParentHash, markRebuildOnInit,
+        nowMillis, CloseGate.NONE);
+  }
+
+  static ServingIndexStore open(Path directory, Engine engine, long historyStartBlock,
+      byte[] baselineParentHash, boolean markRebuildOnInit, long nowMillis, CloseGate gate)
+      throws IOException {
     Path admitted = Objects.requireNonNull(directory, "directory");
     Objects.requireNonNull(engine, "engine");
     requireHash(baselineParentHash);
@@ -108,6 +115,7 @@ final class ServingIndexStore implements Closeable {
       throw new ServingFaultException(Reason.INDEX_INCOMPATIBLE,
           "Legacy serving generations (current) require an explicit rebuild");
     }
+    gate.check();
     if (!Files.isDirectory(admitted, LinkOption.NOFOLLOW_LINKS)) {
       ArchiveFileDurability.createDurably(admitted);
     }
@@ -117,6 +125,7 @@ final class ServingIndexStore implements Closeable {
       throw new ServingFaultException(Reason.INDEX_INCOMPATIBLE,
           "Serving ENGINE identity differs from configuration", incompatible);
     }
+    gate.check();
     ArchiveIndexStorage.Writer writer;
     try {
       writer = ArchiveIndexStorage.openWriter(admitted.resolve(DATABASE), engine);
@@ -126,13 +135,14 @@ final class ServingIndexStore implements Closeable {
     }
     try {
       ServingIndexStore store = openWithWriter(admitted, engine, writer, historyStartBlock,
-          baselineParentHash, markRebuildOnInit, nowMillis);
+          baselineParentHash, markRebuildOnInit, nowMillis, gate);
+      gate.check();
       ArchiveFileDurability.syncDirectory(admitted);
       return store;
-    } catch (IOException | RuntimeException failure) {
+    } catch (IOException | RuntimeException | Error failure) {
       try {
         writer.close();
-      } catch (IOException | RuntimeException closing) {
+      } catch (IOException | RuntimeException | Error closing) {
         failure.addSuppressed(closing);
       }
       throw failure;
@@ -141,10 +151,10 @@ final class ServingIndexStore implements Closeable {
 
   private static ServingIndexStore openWithWriter(Path directory, Engine engine,
       ArchiveIndexStorage.Writer writer, long historyStartBlock, byte[] baseHash,
-      boolean markRebuildOnInit, long nowMillis) throws IOException {
+      boolean markRebuildOnInit, long nowMillis, CloseGate gate) throws IOException {
     byte[] encoded = writer.get(PersistentServingKeyIndexGeneration.PROGRESS_KEY);
     if (encoded == null) {
-      requireOnlyLegacyTail(writer);
+      requireOnlyLegacyTail(writer, gate);
       Descriptor initial = initialDescriptor(historyStartBlock - 1, baseHash);
       ServingStateRecord record = ServingStateRecord.of(historyStartBlock, baseHash,
           markRebuildOnInit, markRebuildOnInit ? nowMillis : 0);
@@ -154,6 +164,7 @@ final class ServingIndexStore implements Closeable {
       batch.add(ArchiveIndexStorage.put(STATE_KEY, record.encode()));
       batch.add(ArchiveIndexStorage.delete(
           PersistentServingKeyIndexGeneration.ARCHIVE_TAIL_KEY_V5));
+      gate.check();
       writer.write(batch, true);
       return new ServingIndexStore(directory, engine, writer, initial, record, true, null);
     }
@@ -171,7 +182,7 @@ final class ServingIndexStore implements Closeable {
     // Reject V1 fixed pages before any maintenance or recovery write. This reads every KeyMeta
     // once per open; it finds no early exit because a database touched by both formats can
     // keep a legacy fixed-page key behind a V2 directory key.
-    requireResyncCompatible(writer);
+    requireResyncCompatible(writer, gate);
     byte[] encodedState = writer.get(STATE_KEY);
     ServingStateRecord record;
     List<Mutation> maintenance = new ArrayList<>();
@@ -193,6 +204,7 @@ final class ServingIndexStore implements Closeable {
           PersistentServingKeyIndexGeneration.ARCHIVE_TAIL_KEY_V5));
     }
     if (!maintenance.isEmpty()) {
+      gate.check();
       writer.write(maintenance, true);
     }
     FlushIntent pendingIntent = readPendingIntent(writer, descriptor);
@@ -206,7 +218,7 @@ final class ServingIndexStore implements Closeable {
    * key, so no early exit is sound. An INLINE-only index carries no page data and is
    * byte-compatible. Only the metadata mode is checked, never page contents.
    */
-  private static void requireResyncCompatible(ArchiveIndexStorage.Writer writer)
+  private static void requireResyncCompatible(ArchiveIndexStorage.Writer writer, CloseGate gate)
       throws IOException {
     try (ArchiveIndexStorage.Reader snapshot = writer.openSnapshot();
         ArchiveIndexStorage.Cursor cursor = snapshot.cursor()) {
@@ -214,6 +226,7 @@ final class ServingIndexStore implements Closeable {
       ArchiveIndexStorage.KeyValue row;
       while ((row = cursor.next()) != null
           && row.getKey()[0] == ServingIndexKeyCodec.KEY_META_PREFIX) {
+        gate.check();
         byte mode = ServingIndexRecordCodec.decodeKeyMeta(row.getValue(),
             (m, count, first, last, inline) -> m);
         if (mode == ServingIndexRecordCodec.PAGED) {
@@ -244,13 +257,14 @@ final class ServingIndexStore implements Closeable {
     return intent;
   }
 
-  private static void requireOnlyLegacyTail(ArchiveIndexStorage.Writer writer)
+  private static void requireOnlyLegacyTail(ArchiveIndexStorage.Writer writer, CloseGate gate)
       throws IOException {
     try (ArchiveIndexStorage.Reader snapshot = writer.openSnapshot();
         ArchiveIndexStorage.Cursor cursor = snapshot.cursor()) {
       cursor.seek(new byte[0]);
       ArchiveIndexStorage.KeyValue entry;
       while ((entry = cursor.next()) != null) {
+        gate.check();
         if (!Arrays.equals(entry.getKey(), PersistentServingKeyIndexGeneration.ARCHIVE_TAIL_KEY_V5)
             && !Arrays.equals(entry.getKey(), STATE_KEY)) {
           throw new ServingFaultException(Reason.INDEX_CORRUPT,
@@ -400,7 +414,7 @@ final class ServingIndexStore implements Closeable {
    */
   void commit(GroupedAppend append, boolean clearRebuild, long dataBatchBytes)
       throws IOException {
-    commit(append, clearRebuild, dataBatchBytes, FlushGate.NONE);
+    commit(append, clearRebuild, dataBatchBytes, CloseGate.NONE);
   }
 
   /**
@@ -409,7 +423,7 @@ final class ServingIndexStore implements Closeable {
    * publishes coverage and progress in the final write, Geth-style data-then-progress. The gate
    * is checked before every durable write, so closing can stop between atomic writes.
    */
-  void commit(GroupedAppend append, boolean clearRebuild, long dataBatchBytes, FlushGate gate)
+  void commit(GroupedAppend append, boolean clearRebuild, long dataBatchBytes, CloseGate gate)
       throws IOException {
     requireWritable();
     requireExtends(append);
@@ -438,7 +452,7 @@ final class ServingIndexStore implements Closeable {
    */
   void recoverFlush(GroupedAppend append, FlushIntent intent, long dataBatchBytes)
       throws IOException {
-    recoverFlush(append, intent, dataBatchBytes, FlushGate.NONE);
+    recoverFlush(append, intent, dataBatchBytes, CloseGate.NONE);
   }
 
   /**
@@ -448,7 +462,7 @@ final class ServingIndexStore implements Closeable {
    * and may itself be interrupted. The gate is checked before every durable write.
    */
   void recoverFlush(GroupedAppend append, FlushIntent intent, long dataBatchBytes,
-      FlushGate gate) throws IOException {
+      CloseGate gate) throws IOException {
     requireWritable();
     requireExtends(append);
     if (intent.baseThrough != append.indexedFrom
@@ -608,7 +622,7 @@ final class ServingIndexStore implements Closeable {
     /** An interrupted flush left an intent on disk; any completion path must remove it. */
     private final boolean existingIntent;
     /** Checked before every durable write; throwing stops between atomic writes. */
-    private final FlushGate gate;
+    private final CloseGate gate;
     private final List<Mutation> current = new ArrayList<>();
     private long currentBytes;
     private long totalBytes;
@@ -616,7 +630,7 @@ final class ServingIndexStore implements Closeable {
     private boolean intentWritten;
 
     private FlushFlow(GroupedAppend append, Next next, boolean clearRebuild, long batchBytes,
-        boolean existingIntent, FlushGate gate) {
+        boolean existingIntent, CloseGate gate) {
       this.append = append;
       this.next = next;
       this.clearRebuild = clearRebuild;
@@ -909,10 +923,10 @@ final class ServingIndexStore implements Closeable {
     }
   }
 
-  /** Consulted before every durable write; throwing stops between two atomic writes. */
+  /** Stops opening or flushing at a boundary where the current operation can be abandoned. */
   @FunctionalInterface
-  interface FlushGate {
-    FlushGate NONE = () -> { };
+  interface CloseGate {
+    CloseGate NONE = () -> { };
 
     void check() throws IOException;
   }

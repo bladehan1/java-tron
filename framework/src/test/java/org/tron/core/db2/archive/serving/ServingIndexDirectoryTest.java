@@ -19,6 +19,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -241,6 +242,38 @@ public class ServingIndexDirectoryTest {
     }
     assertEquals(0, IndexStorageTestSupport.openReferenceCount(
         directory.resolve("keys"), Engine.ROCKSDB));
+  }
+
+  @Test
+  public void cancelledCompatibilityScanClosesWriterWithoutStateMaintenance() throws Exception {
+    Path directory = temporaryFolder.newFolder().toPath().resolve("single-v1");
+    Path database = directory.resolve(ServingIndexStore.DATABASE);
+    try (ServingIndexStore store = open(directory)) {
+      store.commit(plan(store, blocks(B0, 5, 3)), false);
+    }
+    try (ArchiveIndexStorage.Writer writer = ArchiveIndexStorage.openWriter(
+        database, Engine.ROCKSDB)) {
+      writer.write(Collections.singletonList(ArchiveIndexStorage.delete(
+          ServingIndexStore.STATE_KEY)), true);
+    }
+    AtomicInteger checksWithWriter = new AtomicInteger();
+    IOException cancelled = new IOException("closing during compatibility scan");
+    IOException failure = assertThrows(IOException.class, () -> ServingIndexStore.open(
+        directory, Engine.ROCKSDB, B0, hash(B0 - 1), false, 1, () -> {
+          if (IndexStorageTestSupport.openReferenceCount(database, Engine.ROCKSDB) > 0
+              && checksWithWriter.incrementAndGet() == 2) {
+            throw cancelled;
+          }
+        }));
+    assertEquals(cancelled, failure);
+    assertEquals(0, IndexStorageTestSupport.openReferenceCount(database, Engine.ROCKSDB));
+    try (ArchiveIndexStorage.Reader snapshot =
+        ArchiveIndexStorage.openReader(database, Engine.ROCKSDB)) {
+      assertNull(snapshot.get(ServingIndexStore.STATE_KEY));
+    }
+    try (ServingIndexStore store = open(directory)) {
+      assertEquals(B0 + 4, store.indexedThrough());
+    }
   }
 
   @Test
