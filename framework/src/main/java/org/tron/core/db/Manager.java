@@ -800,30 +800,6 @@ public class Manager {
   }
 
   void validateTapos(TransactionCapsule transactionCapsule) throws TaposException {
-    byte[] refBlockHash = transactionCapsule.getInstance()
-        .getRawData().getRefBlockHash().toByteArray();
-    byte[] refBlockNumBytes = transactionCapsule.getInstance()
-        .getRawData().getRefBlockBytes().toByteArray();
-    try {
-      byte[] blockHash = chainBaseManager.getRecentBlockStore().get(refBlockNumBytes).getData();
-      if (!Arrays.equals(blockHash, refBlockHash)) {
-        String str = String.format(
-            "Tapos failed, different block hash, %s, %s , recent block %s, "
-                + "solid block %s head block %s",
-            ByteArray.toLong(refBlockNumBytes), Hex.toHexString(refBlockHash),
-            Hex.toHexString(blockHash),
-            chainBaseManager.getSolidBlockId().getString(),
-            chainBaseManager.getHeadBlockId().getString());
-        throw new TaposException(str);
-      }
-    } catch (ItemNotFoundException e) {
-      String str = String
-          .format("Tapos failed, block not found, ref block %s, %s , solid block %s head block %s",
-              ByteArray.toLong(refBlockNumBytes), Hex.toHexString(refBlockHash),
-              chainBaseManager.getSolidBlockId().getString(),
-              chainBaseManager.getHeadBlockId().getString());
-      throw new TaposException(str);
-    }
   }
 
   void validateCommon(TransactionCapsule transactionCapsule)
@@ -846,19 +822,6 @@ public class Manager {
           "Too big transaction, TxId %s, the size is %d bytes, maxTxSize %d",
           transactionCapsule.getTransactionId(), transactionCapsule.getData().length,
           TRANSACTION_MAX_BYTE_SIZE));
-    }
-    long transactionExpiration = transactionCapsule.getExpiration();
-    long headBlockTime = chainBaseManager.getHeadBlockTimeStamp();
-    if (transactionCapsule.isInBlock()
-        && chainBaseManager.getDynamicPropertiesStore().allowConsensusLogicOptimization()) {
-      transactionCapsule.checkExpiration(chainBaseManager.getNextBlockSlotTime());
-    }
-    if (transactionExpiration <= headBlockTime
-        || transactionExpiration > headBlockTime + Constant.MAXIMUM_TIME_UNTIL_EXPIRATION) {
-      throw new TransactionExpirationException(
-          String.format(
-          "Transaction expiration, transaction expiration time is %d, but headBlockTime is %d",
-              transactionExpiration, headBlockTime));
     }
   }
 
