@@ -140,7 +140,7 @@ public class VMActuator implements Actuator2 {
     //Route Type
     ContractType contractType = this.trx.getRawData().getContract(0).getType();
     //Prepare Repository
-    rootRepository = RepositoryImpl.createRoot(context.getStoreFactory());
+    rootRepository = RepositoryImpl.createRoot(context.getStoreFactory(), context.getPqKeyLookup());
 
     enableEventListener = context.isEventPluginLoaded();
 

@@ -170,6 +170,7 @@ import org.tron.core.db.BandwidthProcessor;
 import org.tron.core.db.BlockIndexStore;
 import org.tron.core.db.EnergyProcessor;
 import org.tron.core.db.Manager;
+import org.tron.core.db.PqKeyLookup;
 import org.tron.core.db.TransactionContext;
 import org.tron.core.db2.core.Chainbase;
 import org.tron.core.db2.core.Chainbase.Cursor;
@@ -1749,6 +1750,11 @@ public class Wallet {
     builder.addChainParameter(Protocol.ChainParameters.ChainParameter.newBuilder()
         .setKey("getAllowHardenExchangeCalculation")
         .setValue(dbManager.getDynamicPropertiesStore().getAllowHardenExchangeCalculation())
+        .build());
+
+    builder.addChainParameter(Protocol.ChainParameters.ChainParameter.newBuilder()
+        .setKey("getAllowPqPublicKeyRegistration")
+        .setValue(dbManager.getDynamicPropertiesStore().getAllowPqPublicKeyRegistration())
         .build());
 
     builder.addChainParameter(Protocol.ChainParameters.ChainParameter.newBuilder()
@@ -3439,6 +3445,14 @@ public class Wallet {
         StoreFactory.getInstance(), true, false);
     VMActuator vmActuator = new VMActuator(true);
 
+    PqKeyLookup lookup = new PqKeyLookup(address -> dbManager.withHeadSignatureState(() -> {
+      if (!headBlockCapsule.getBlockId().equals(chainBaseManager.getHeadBlockId())) {
+        throw new IllegalStateException("Head changed during PQ key lookup");
+      }
+      return chainBaseManager.getDynamicPropertiesStore().supportPqPublicKeyRegistration()
+          ? chainBaseManager.getPqPublicKeyStore().find(address) : null;
+    }));
+    context.setPqKeyLookup(lookup);
     try {
       vmActuator.validate(context);
       vmActuator.execute(context);
@@ -3446,6 +3460,7 @@ public class Wallet {
       // constant call runs on a pooled RPC worker; drop its thread-local VM config view so it
       // can never leak into a later (block/broadcast) execution on the same thread.
       VMConfig.clearLocalSnapshot();
+      lookup.close();
     }
 
     ProgramResult result = context.getProgramResult();

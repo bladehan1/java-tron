@@ -944,6 +944,7 @@ public class AccountPermissionUpdateActuatorTest extends BaseTest {
         "Witness permission needn't operations");
   }
 
+  // PQ key registration requires Owner permission and has no Active operation bit.
   @Test
   public void checkAvailableContractTypeCorrespondingToCode() {
     // note: The aim of this test case is to show how the current codes work.
@@ -962,6 +963,7 @@ public class AccountPermissionUpdateActuatorTest extends BaseTest {
     for (ContractType contractType : ContractType.values()) {
       if (contractType == org.tron.protos.Protocol.Transaction.Contract.ContractType.UNRECOGNIZED
           || contractType == ContractType.ClearABIContract
+          || contractType == ContractType.PqPublicKeyRegisterContract
           || contractType == ContractType.UpdateBrokerageContract) {
         continue;
       }
@@ -990,6 +992,7 @@ public class AccountPermissionUpdateActuatorTest extends BaseTest {
       if (contractType == org.tron.protos.Protocol.Transaction.Contract.ContractType.UNRECOGNIZED
           || contractType == ContractType.AccountPermissionUpdateContract
           || contractType == ContractType.ClearABIContract
+          || contractType == ContractType.PqPublicKeyRegisterContract
           || contractType == ContractType.UpdateBrokerageContract) {
         continue;
       }
@@ -1011,6 +1014,7 @@ public class AccountPermissionUpdateActuatorTest extends BaseTest {
     byte[] availableContractType = new byte[32];
     for (ContractType contractType : ContractType.values()) {
       if (contractType == org.tron.protos.Protocol.Transaction.Contract.ContractType.UNRECOGNIZED
+          || contractType == ContractType.PqPublicKeyRegisterContract
           || contractType == ContractType.UpdateBrokerageContract) {
         continue;
       }
@@ -1033,6 +1037,7 @@ public class AccountPermissionUpdateActuatorTest extends BaseTest {
     for (ContractType contractType : ContractType.values()) {
       if (contractType == org.tron.protos.Protocol.Transaction.Contract.ContractType.UNRECOGNIZED
           || contractType == ContractType.AccountPermissionUpdateContract
+          || contractType == ContractType.PqPublicKeyRegisterContract
           || contractType == ContractType.UpdateBrokerageContract) {
         continue;
       }

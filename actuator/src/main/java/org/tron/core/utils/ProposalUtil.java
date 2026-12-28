@@ -953,6 +953,21 @@ public class ProposalUtil {
         }
         break;
       }
+      case ALLOW_PQ_PUBLIC_KEY_REGISTRATION: {
+        if (!forkController.pass(ForkBlockVersionEnum.VERSION_4_8_3_PQ2)) {
+          throw new ContractValidateException(
+              "Bad chain parameter id [ALLOW_PQ_PUBLIC_KEY_REGISTRATION]");
+        }
+        if (value != 1) {
+          throw new ContractValidateException(
+              PRE_VALUE_NOT_ONE_ERROR + "ALLOW_PQ_PUBLIC_KEY_REGISTRATION" + VALUE_NOT_ONE_ERROR);
+        }
+        if (dynamicPropertiesStore.getAllowPqPublicKeyRegistration() == 1L) {
+          throw new ContractValidateException(
+              "[ALLOW_PQ_PUBLIC_KEY_REGISTRATION] is already enabled");
+        }
+        break;
+      }
       case PQ_PUBLIC_KEY_REGISTRATION_FEE: {
         if (!dynamicPropertiesStore.supportPqPublicKeyRegistration()) {
           throw new ContractValidateException(
@@ -1179,6 +1194,7 @@ public class ProposalUtil {
     ALLOW_TVM_RESOURCE_OPTIMIZATION(104), // 0, 1
     ALLOW_FN_DSA_512(1000), // 0, 1
     ALLOW_ML_DSA_44(1001), // 0, 1
+    ALLOW_PQ_PUBLIC_KEY_REGISTRATION(1002), // 1
     PQ_PUBLIC_KEY_REGISTRATION_FEE(1003); // Sun
     private long code;
 

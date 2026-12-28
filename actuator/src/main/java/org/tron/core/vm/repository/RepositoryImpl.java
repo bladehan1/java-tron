@@ -45,6 +45,7 @@ import org.tron.core.config.Parameter;
 import org.tron.core.db.BlockIndexStore;
 import org.tron.core.db.BlockStore;
 import org.tron.core.db.KhaosDatabase;
+import org.tron.core.db.PqKeyLookup;
 import org.tron.core.db.TransactionTrace;
 import org.tron.core.exception.BadItemException;
 import org.tron.core.exception.ItemNotFoundException;
@@ -87,6 +88,7 @@ public class RepositoryImpl implements Repository {
   private static final byte[] TOTAL_TRON_POWER_WEIGHT = "TOTAL_TRON_POWER_WEIGHT".getBytes();
 
   private StoreFactory storeFactory;
+  private PqKeyLookup pqKeyLookup;
   @Getter
   private DynamicPropertiesStore dynamicPropertiesStore;
   @Getter
@@ -152,7 +154,19 @@ public class RepositoryImpl implements Repository {
     return new RepositoryImpl(storeFactory, null);
   }
 
+  public static RepositoryImpl createRoot(StoreFactory storeFactory, PqKeyLookup lookup) {
+    RepositoryImpl root = createRoot(storeFactory);
+    root.pqKeyLookup = lookup;
+    return root;
+  }
+
+  @Override
+  public Protocol.PqPublicKeyRecord getRegisteredPqKey(byte[] address) {
+    return pqKeyLookup == null ? null : pqKeyLookup.find(address);
+  }
+
   protected void init(StoreFactory storeFactory, RepositoryImpl parent) {
+    pqKeyLookup = parent == null ? null : parent.pqKeyLookup;
     if (storeFactory != null) {
       this.storeFactory = storeFactory;
       ChainBaseManager manager = storeFactory.getChainBaseManager();

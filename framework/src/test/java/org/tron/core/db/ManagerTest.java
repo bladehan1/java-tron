@@ -1957,9 +1957,10 @@ public class ManagerTest extends BaseMethodTest {
             .setOwnerAddress(signer).setSignerAddress(signer).setScheme(PQScheme.ML_DSA_44)
             .setPublicKey(publicKey).build();
     TransactionCapsule registration = signPqRegistration(request, pqKey, parent, time + 60_000);
+    chainManager.getDynamicPropertiesStore().saveLatestVersion(42);
     assertThrows(ValidateSignatureException.class, () -> dbManager.pushTransaction(registration));
 
-    chainManager.getDynamicPropertiesStore().saveLatestVersion(42);
+    chainManager.getDynamicPropertiesStore().saveAllowPqPublicKeyRegistration(1L);
     Transaction addressOnly = registration.getInstance().toBuilder()
         .setPqAuthSig(0, registration.getInstance().getPqAuthSig(0).toBuilder()
             .setSignerAddress(signer)).build();
@@ -2019,6 +2020,7 @@ public class ManagerTest extends BaseMethodTest {
     dbManager.pushBlock(parent);
     DynamicPropertiesStore properties = chainManager.getDynamicPropertiesStore();
     properties.saveLatestVersion(42);
+    properties.saveAllowPqPublicKeyRegistration(1L);
     properties.saveAllowMlDsa44(1L);
     MLDSA44 key = new MLDSA44();
     ByteString signer = ByteString.copyFrom(key.getAddress());
@@ -2095,6 +2097,7 @@ public class ManagerTest extends BaseMethodTest {
     BlockCapsule parent = new BlockCapsule(blockGenerate.getSignedBlock(witness, time, witnessKey));
     dbManager.pushBlock(parent);
     chainManager.getDynamicPropertiesStore().saveLatestVersion(42);
+    chainManager.getDynamicPropertiesStore().saveAllowPqPublicKeyRegistration(1L);
     chainManager.getDynamicPropertiesStore().saveAllowMlDsa44(1L);
 
     ECKey ownerKey = new ECKey(Utils.getRandom());
@@ -2248,6 +2251,7 @@ public class ManagerTest extends BaseMethodTest {
       parent = new BlockCapsule(blockGenerate.getSignedBlock(witness, 1623529947843L, witnessKey));
       dbManager.pushBlock(parent);
       properties.saveLatestVersion(42);
+      properties.saveAllowPqPublicKeyRegistration(1L);
       properties.saveAllowMlDsa44(1L);
       chainManager.getAccountStore().put(key.getAddress(), new AccountCapsule(
           Account.newBuilder().setAddress(signer).setBalance(1_000_000_000L).build()));

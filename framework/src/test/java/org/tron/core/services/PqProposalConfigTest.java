@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.tron.core.utils.ProposalUtil.ProposalType.ALLOW_FN_DSA_512;
 import static org.tron.core.utils.ProposalUtil.ProposalType.ALLOW_ML_DSA_44;
+import static org.tron.core.utils.ProposalUtil.ProposalType.ALLOW_PQ_PUBLIC_KEY_REGISTRATION;
 import static org.tron.core.utils.ProposalUtil.ProposalType.PQ_PUBLIC_KEY_REGISTRATION_FEE;
 
 import java.io.IOException;
@@ -45,6 +46,13 @@ public class PqProposalConfigTest extends BaseTest {
     assertEquals(1_000_000L, store.getPqPublicKeyRegistrationFee());
     try (ISession ignored = dbManager.getRevokingStore().buildSession(true)) {
       store.saveLatestVersion(42);
+      assertFalse(store.supportPqPublicKeyRegistration());
+      assertTrue(ProposalService.process(dbManager, new ProposalCapsule(Proposal.newBuilder()
+          .putParameters(ALLOW_PQ_PUBLIC_KEY_REGISTRATION.getCode(), 1L).build())));
+      assertTrue(store.supportPqPublicKeyRegistration());
+      assertTrue(wallet.getChainParameters().getChainParameterList().stream()
+          .anyMatch(p -> p.getKey().equals("getAllowPqPublicKeyRegistration")
+              && p.getValue() == 1L));
       assertTrue(ProposalService.process(dbManager, new ProposalCapsule(Proposal.newBuilder()
           .putParameters(PQ_PUBLIC_KEY_REGISTRATION_FEE.getCode(), 2_000_000L).build())));
       assertEquals(2_000_000L, store.getPqPublicKeyRegistrationFee());
@@ -52,6 +60,7 @@ public class PqProposalConfigTest extends BaseTest {
           .anyMatch(p -> p.getKey().equals("getPqPublicKeyRegistrationFee")
               && p.getValue() == 2_000_000L));
     }
+    assertEquals(0L, store.getAllowPqPublicKeyRegistration());
     assertEquals(1_000_000L, store.getPqPublicKeyRegistrationFee());
   }
 

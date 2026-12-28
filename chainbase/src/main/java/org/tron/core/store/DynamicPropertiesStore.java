@@ -266,6 +266,8 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
   private static final byte[] TURKISH_KEY_MIGRATION_DONE =
       "TURKISH_KEY_MIGRATION_DONE".getBytes();
 
+  private static final byte[] ALLOW_PQ_PUBLIC_KEY_REGISTRATION =
+      "ALLOW_PQ_PUBLIC_KEY_REGISTRATION".getBytes();
   private static final byte[] PQ_PUBLIC_KEY_REGISTRATION_FEE =
       "PQ_PUBLIC_KEY_REGISTRATION_FEE".getBytes();
   private static final byte[] ALLOW_FN_DSA_512 = "ALLOW_FN_DSA_512".getBytes();
@@ -3134,10 +3136,22 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
         .orElse(0L);
   }
 
+  public long getAllowPqPublicKeyRegistration() {
+    return Optional.ofNullable(getUnchecked(ALLOW_PQ_PUBLIC_KEY_REGISTRATION))
+        .map(BytesCapsule::getData)
+        .map(ByteArray::toLong)
+        .orElse(0L);
+  }
+
+  public void saveAllowPqPublicKeyRegistration(long value) {
+    put(ALLOW_PQ_PUBLIC_KEY_REGISTRATION, new BytesCapsule(ByteArray.fromLong(value)));
+  }
+
   public boolean supportPqPublicKeyRegistration() {
     BytesCapsule version = getUnchecked(VERSION_NUMBER);
     return version != null && ByteArray.toInt(version.getData())
-        >= ForkBlockVersionEnum.VERSION_4_8_3_PQ2.getValue();
+        >= ForkBlockVersionEnum.VERSION_4_8_3_PQ2.getValue()
+        && getAllowPqPublicKeyRegistration() == 1L;
   }
 
   public long getPqPublicKeyRegistrationFee() {

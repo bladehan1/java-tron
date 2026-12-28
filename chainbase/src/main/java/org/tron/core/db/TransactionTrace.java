@@ -181,6 +181,22 @@ public class TransactionTrace {
     receipt.addNetFee(netFee);
   }
 
+  public void exec(PqSignatureContext parent)
+      throws ContractExeException, ContractValidateException, VMIllegalException {
+    if (parent == null || !needVM()) {
+      exec();
+      return;
+    }
+    PqKeyLookup lookup = PqKeyLookup.forParent(parent,
+        storeFactory.getChainBaseManager().getPqPublicKeyStore());
+    transactionContext.setPqKeyLookup(lookup);
+    try {
+      exec();
+    } finally {
+      lookup.close();
+    }
+  }
+
   public void exec()
       throws ContractExeException, ContractValidateException, VMIllegalException {
     /*  VM execute  */

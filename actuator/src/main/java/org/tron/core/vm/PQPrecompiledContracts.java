@@ -35,6 +35,7 @@ import org.tron.core.vm.program.Program;
 import org.tron.core.vm.program.Program.OutOfTimeException;
 import org.tron.protos.Protocol.PQScheme;
 import org.tron.protos.Protocol.Permission;
+import org.tron.protos.Protocol.PqPublicKeyRecord;
 
 @Slf4j(topic = "VM")
 public class PQPrecompiledContracts {
@@ -167,6 +168,28 @@ public class PQPrecompiledContracts {
     return bytesArray;
   }
 
+  private static byte[] registeredKey(PrecompiledContracts.PrecompiledContract contract,
+      PQScheme scheme, byte[] address) {
+    if (contract.getDeposit() == null) {
+      return null;
+    }
+    PqPublicKeyRecord record = contract.getDeposit().getRegisteredPqKey(address);
+    return record != null && record.getScheme() == scheme
+        ? record.getPublicKey().toByteArray() : null;
+  }
+
+  // Resolve empty slots on the VM thread before dispatching stateless verification tasks.
+  private static void resolveBatchKeys(PrecompiledContracts.PrecompiledContract contract,
+      PQScheme scheme, byte[][] keys, byte[][] addresses) {
+    for (int i = 0; i < keys.length; i++) {
+      if (keys[i].length == 0) {
+        byte[] signer = copyOfRange(addresses[i],
+            WORD_SIZE - Constant.TRON_ADDRESS_SIZE, WORD_SIZE);
+        keys[i] = registeredKey(contract, scheme, signer);
+      }
+    }
+  }
+
   /**
    * Verifies a FN-DSA / Falcon-512 signature (FIPS-206 draft). EIP-8052 / TRON extension.
    *
@@ -183,7 +206,8 @@ public class PQPrecompiledContracts {
    * is recovered by scanning the slot backwards for the first non-zero byte. Before
    * verifying, the precompile re-inserts the {@code 0x39} header that BC's
    * {@code FalconSigner} requires (it rejects any first byte ≠ {@code 0x30 + logn}).
-   * Total input length must equal exactly 1594 (no trailing bytes; matches 0x100
+   * After activation a 21-byte signer can replace the key (719 B total).
+   * Full-key input length must equal exactly 1594 (no trailing bytes; matches 0x100
    * P256Verify / EIP-7951 strictness).
    *
    * <p>Returns a 32-byte word: 1 on valid signature, 0 otherwise. Malformed
@@ -203,7 +227,8 @@ public class PQPrecompiledContracts {
 
     @Override
     public Pair<Boolean, byte[]> execute(byte[] data) {
-      if (data == null || data.length != INPUT_LEN) {
+      if (data == null || (data.length != INPUT_LEN
+          && data.length != MSG_LEN + FNDSA512_SIG_SLOT_LEN + Constant.TRON_ADDRESS_SIZE)) {
         return Pair.of(true, DataWord.ZERO().getData());
       }
       try {
@@ -216,8 +241,11 @@ public class PQPrecompiledContracts {
         if (sig == null) {
           return Pair.of(true, DataWord.ZERO().getData());
         }
-        byte[] pk = copyOfRange(data, sigEnd, INPUT_LEN);
-        boolean ok = FNDSA512.verify(pk, msg, sig);
+        byte[] pk = copyOfRange(data, sigEnd, data.length);
+        if (pk.length == Constant.TRON_ADDRESS_SIZE) {
+          pk = registeredKey(this, PQScheme.FN_DSA_512, pk);
+        }
+        boolean ok = pk != null && FNDSA512.verify(pk, msg, sig);
         return Pair.of(true, ok ? DataWord.ONE().getData() : DataWord.ZERO().getData());
       } catch (Throwable t) {
         return Pair.of(true, DataWord.ZERO().getData());
@@ -240,7 +268,7 @@ public class PQPrecompiledContracts {
    *       bytes[]   signatures,            // word[1] = offset; each 666 B EIP-8052 headerless
    *                                        //          slot (salt‖s2, no 0x39), zero-padded;
    *                                        //          body ends at last non-zero byte
-   *       bytes[]   publicKeys,            // word[2] = offset; each 896 B
+   *       bytes[]   publicKeys,            // word[2] = offset; 896 B or empty for lookup
    *       bytes32[] expectedAddresses      // word[3] = offset; 21-byte addr in low 21 bytes
    *   ) returns (bytes32)
    * </pre>
@@ -330,6 +358,7 @@ public class PQPrecompiledContracts {
         return Pair.of(false, EMPTY_BYTE_ARRAY);
       }
 
+      resolveBatchKeys(this, PQScheme.FN_DSA_512, publicKeys, addresses);
       byte[] res = new byte[WORD_SIZE];
       if (isConstantCall()) {
         for (int i = 0; i < cnt; i++) {
@@ -423,7 +452,8 @@ public class PQPrecompiledContracts {
    * Verifies an ML-DSA-44 signature (FIPS 204 / CRYSTALS-Dilithium-2).
    *
    * <p>Input layout: {@code [msg 32B | sig 2420B | pk 1312B]} — total 3764 B,
-   * strict equality. Returns a 32-byte word (1 on valid, 0 otherwise);
+   * or 2473 B with a registered 21-byte signer replacing pk after activation.
+   * Returns a 32-byte word (1 on valid, 0 otherwise);
    * malformed input returns 0 without error.
    *
    * <p><b>Diverges from EIP-8051 on pk only.</b> {@code msg} and {@code sig}
@@ -446,14 +476,18 @@ public class PQPrecompiledContracts {
 
     @Override
     public Pair<Boolean, byte[]> execute(byte[] data) {
-      if (data == null || data.length != INPUT_LEN) {
+      if (data == null || (data.length != INPUT_LEN
+          && data.length != MSG_LEN + MLDSA44.SIGNATURE_LENGTH + Constant.TRON_ADDRESS_SIZE)) {
         return Pair.of(true, DataWord.ZERO().getData());
       }
       try {
         byte[] msg = copyOfRange(data, 0, MSG_LEN);
         byte[] sig = copyOfRange(data, MSG_LEN, MSG_LEN + MLDSA44.SIGNATURE_LENGTH);
-        byte[] pk = copyOfRange(data, MSG_LEN + MLDSA44.SIGNATURE_LENGTH, INPUT_LEN);
-        boolean ok = MLDSA44.verify(pk, msg, sig);
+        byte[] pk = copyOfRange(data, MSG_LEN + MLDSA44.SIGNATURE_LENGTH, data.length);
+        if (pk.length == Constant.TRON_ADDRESS_SIZE) {
+          pk = registeredKey(this, PQScheme.ML_DSA_44, pk);
+        }
+        boolean ok = pk != null && MLDSA44.verify(pk, msg, sig);
         return Pair.of(true,
             ok ? DataWord.ONE().getData() : DataWord.ZERO().getData());
       } catch (Throwable t) {
@@ -466,7 +500,7 @@ public class PQPrecompiledContracts {
    * 0x02000019 BatchValidateMlDsa44 — independent per-element ML-DSA-44 verify.
    * Returns a 256-bit bitmap where bit {@code i} is set iff
    * {@code derive(pk_i) == expectedAddr_i} AND {@code MLDSA44.verify(pk_i, hash, sig_i)}.
-   * Same ABI shape as 0x02000017, with sigs 2420 B and pks 1312 B.
+   * Same ABI shape as 0x02000017, with sigs 2420 B and pks 1312 B or empty.
    * {@code MAX_SIZE = 16}; energy is {@code cnt × 2400}.
    */
   public static class BatchValidateMlDsa44 extends PrecompiledContracts.PrecompiledContract {
@@ -545,6 +579,7 @@ public class PQPrecompiledContracts {
         return Pair.of(false, EMPTY_BYTE_ARRAY);
       }
 
+      resolveBatchKeys(this, PQScheme.ML_DSA_44, publicKeys, addresses);
       byte[] res = new byte[WORD_SIZE];
       if (isConstantCall()) {
         for (int i = 0; i < cnt; i++) {
@@ -643,7 +678,7 @@ public class PQPrecompiledContracts {
    *       bytes[] ecdsaSigs,      // word[3] = offset; 65 B each
    *       uint8[] pqSchemes,      // word[4] = offset; FN_DSA_512=1, ML_DSA_44=2
    *       bytes[] pqSigs,         // word[5] = offset; per-scheme fixed slot
-   *       bytes[] pqPks           // word[6] = offset; per-scheme exact length
+   *       bytes[] pqPks           // word[6] = offset; full key or 21-byte signer
    *   ) returns (bytes32)         // 1 on (totalWeight >= threshold), 0 otherwise
    * </pre>
    *
@@ -808,6 +843,9 @@ public class PQPrecompiledContracts {
           }
           byte[] sig = pqSigs[i];
           byte[] pk = pqPks[i];
+          if (pk.length == Constant.TRON_ADDRESS_SIZE) {
+            pk = registeredKey(this, scheme, pk);
+          }
           int expectedPkLen = PQSchemeRegistry.getPublicKeyLength(scheme);
           int expectedSigSlot = scheme == PQScheme.FN_DSA_512
               ? FNDSA512_SIG_SLOT_LEN
