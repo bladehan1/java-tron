@@ -23,6 +23,7 @@ import org.tron.core.vm.repository.Key;
 import org.tron.core.vm.repository.Repository;
 import org.tron.core.vm.repository.Value;
 import org.tron.protos.Protocol.AccountType;
+import org.tron.protos.Protocol.PqPublicKeyRecord;
 
 public class ContractState implements Repository, ProgramListenerAware {
 
@@ -54,6 +55,11 @@ public class ContractState implements Repository, ProgramListenerAware {
   @Override
   public AssetIssueStore getAssetIssueStore() {
     return repository.getAssetIssueStore();
+  }
+
+  @Override
+  public PqPublicKeyRecord getRegisteredPqKey(byte[] address) {
+    return repository.getRegisteredPqKey(address);
   }
 
   @Override

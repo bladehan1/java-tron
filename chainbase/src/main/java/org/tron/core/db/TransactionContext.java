@@ -12,6 +12,7 @@ public class TransactionContext {
   private BlockCapsule blockCap;
   private TransactionCapsule trxCap;
   private StoreFactory storeFactory;
+  private PqKeyLookup pqKeyLookup;
   private ProgramResult programResult = new ProgramResult();
   private boolean isStatic;
   private boolean eventPluginLoaded;

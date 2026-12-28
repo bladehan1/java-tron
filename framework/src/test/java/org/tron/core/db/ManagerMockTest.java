@@ -142,7 +142,7 @@ public class ManagerMockTest {
       Assert.assertEquals(1, traces.constructed().size());
       TransactionTrace trace = traces.constructed().get(0);
       verify(trace).init(blockCapMock, false);
-      verify(trace).exec();
+      verify(trace).exec(null);
       verify(trace).finalization();
       // The second call selects the log label only after processing exceeds 100 ms.
       verify(blockCapMock, times(2)).hasWitnessSignature();

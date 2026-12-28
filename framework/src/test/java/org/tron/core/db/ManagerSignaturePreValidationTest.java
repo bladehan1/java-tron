@@ -131,9 +131,10 @@ public class ManagerSignaturePreValidationTest {
 
   private void invokePreValidate(Manager manager, List<TransactionCapsule> transactions)
       throws Exception {
-    Method method = Manager.class.getDeclaredMethod("preValidateTransactionSign", List.class);
+    Method method = Manager.class.getDeclaredMethod("preValidateTransactionSign",
+        List.class, PqSignatureContext.class);
     method.setAccessible(true);
-    method.invoke(manager, transactions);
+    method.invoke(manager, transactions, null);
   }
 
   private void setField(Manager manager, String fieldName, Object value) throws Exception {

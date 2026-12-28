@@ -24,7 +24,12 @@ import org.tron.common.utils.Sha256Hash;
 import org.tron.common.utils.StringUtil;
 import org.tron.common.utils.client.utils.AbiUtil;
 import org.tron.core.capsule.AccountCapsule;
+import org.tron.core.capsule.PqPublicKeyCapsule;
 import org.tron.core.config.args.Args;
+import org.tron.core.db.PqKeyLookup;
+import org.tron.core.db.PqSignatureContext;
+import org.tron.core.db2.ISession;
+import org.tron.core.store.PqPublicKeyStore;
 import org.tron.core.store.StoreFactory;
 import org.tron.core.vm.PQPrecompiledContracts.ValidateMultiPQSig;
 import org.tron.core.vm.PrecompiledContracts;
@@ -108,6 +113,54 @@ public class ValidateMultiPQSigTest extends BaseTest {
     PrecompiledContract pc = PrecompiledContracts.getContractForAddress(ADDR_0X0200001A);
     Assert.assertNotNull(pc);
     Assert.assertTrue(pc instanceof ValidateMultiPQSig);
+  }
+
+  @Test
+  public void mixedRegisteredAndFullKeysUseParentAndCountEachSignerOnce() {
+    MLDSA44 ml = new MLDSA44();
+    FNDSA512 fn = new FNDSA512();
+    ECKey owner = new ECKey();
+    byte[] data = Sha256Hash.hash(longData);
+    byte[] hash = computeHash(owner.getAddress(), 2, data);
+    String mlSig = Hex.toHexString(ml.sign(hash));
+    String mlKey = Hex.toHexString(ml.getPublicKey());
+    String mlAddress = Hex.toHexString(ml.getAddress());
+    String fnKey = Hex.toHexString(fn.getPublicKey());
+    List<String> signatures = Arrays.asList(mlSig, Hex.toHexString(padFalconSig(fn.sign(hash))));
+    List<Integer> schemes = Arrays.asList(TAG_ML_DSA_44, TAG_FN_DSA_512);
+    byte[] full = encodeInput(owner.getAddress(), 2, data, Collections.emptyList(),
+        schemes, signatures, Arrays.asList(mlKey, fnKey));
+    byte[] mixed = encodeInput(owner.getAddress(), 2, data, Collections.emptyList(),
+        schemes, signatures, Arrays.asList(mlAddress, fnKey));
+    byte[] duplicate = encodeInput(owner.getAddress(), 2, data, Collections.emptyList(),
+        Arrays.asList(TAG_ML_DSA_44, TAG_ML_DSA_44), Arrays.asList(mlSig, mlSig),
+        Arrays.asList(mlAddress, mlKey));
+    Assert.assertEquals(contract.getEnergyForData(full), contract.getEnergyForData(mixed));
+    PqPublicKeyStore registry = dbManager.getChainBaseManager().getPqPublicKeyStore();
+    try (ISession outer = dbManager.getRevokingStore().buildSession(true)) {
+      dbManager.getDynamicPropertiesStore().saveLatestVersion(42);
+      dbManager.getDynamicPropertiesStore().saveAllowPqPublicKeyRegistration(1L);
+      setupPermission(owner, Collections.emptyList(), Collections.emptyList(),
+          2, Arrays.asList(ml.getAddress(), fn.getAddress()), Arrays.asList(1, 1));
+      try (ISession block = dbManager.getRevokingStore().buildSession(true);
+          PqKeyLookup parent = PqKeyLookup.forParent(
+              new PqSignatureContext(dbManager.getChainBaseManager(), 1), registry)) {
+        contract.setRepository(RepositoryImpl.createRoot(StoreFactory.getInstance(), parent));
+        Assert.assertFalse(contract.execute(mixed).getLeft());
+        registry.put(ml.getAddress(), new PqPublicKeyCapsule(Protocol.PqPublicKeyRecord.newBuilder()
+            .setScheme(PQScheme.ML_DSA_44).setPublicKey(ByteString.copyFrom(ml.getPublicKey()))
+            .build()));
+        Assert.assertFalse(contract.execute(mixed).getLeft());
+        Assert.assertArrayEquals(DataWord.ONE().getData(), contract.execute(full).getRight());
+        try (PqKeyLookup next = PqKeyLookup.forParent(
+            new PqSignatureContext(dbManager.getChainBaseManager(), 0), registry)) {
+          contract.setRepository(RepositoryImpl.createRoot(StoreFactory.getInstance(), next));
+          Assert.assertArrayEquals(DataWord.ONE().getData(), contract.execute(mixed).getRight());
+          Assert.assertArrayEquals(DataWord.ZERO().getData(),
+              contract.execute(duplicate).getRight());
+        }
+      }
+    }
   }
 
   // ---------- happy paths ----------

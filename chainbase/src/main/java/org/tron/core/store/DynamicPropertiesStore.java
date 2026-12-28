@@ -22,6 +22,7 @@ import org.tron.common.utils.Sha256Hash;
 import org.tron.common.utils.Time;
 import org.tron.core.capsule.BytesCapsule;
 import org.tron.core.config.Parameter.ChainConstant;
+import org.tron.core.config.Parameter.ForkBlockVersionEnum;
 import org.tron.core.db.TronStoreWithRevoking;
 import org.tron.core.exception.BadItemException;
 import org.tron.core.exception.ItemNotFoundException;
@@ -265,6 +266,10 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
   private static final byte[] TURKISH_KEY_MIGRATION_DONE =
       "TURKISH_KEY_MIGRATION_DONE".getBytes();
 
+  private static final byte[] ALLOW_PQ_PUBLIC_KEY_REGISTRATION =
+      "ALLOW_PQ_PUBLIC_KEY_REGISTRATION".getBytes();
+  private static final byte[] PQ_PUBLIC_KEY_REGISTRATION_FEE =
+      "PQ_PUBLIC_KEY_REGISTRATION_FEE".getBytes();
   private static final byte[] ALLOW_FN_DSA_512 = "ALLOW_FN_DSA_512".getBytes();
 
   private static final byte[] ALLOW_ML_DSA_44 = "ALLOW_ML_DSA_44".getBytes();
@@ -3129,6 +3134,35 @@ public class DynamicPropertiesStore extends TronStoreWithRevoking<BytesCapsule> 
         .map(BytesCapsule::getData)
         .map(ByteArray::toLong)
         .orElse(0L);
+  }
+
+  public long getAllowPqPublicKeyRegistration() {
+    return Optional.ofNullable(getUnchecked(ALLOW_PQ_PUBLIC_KEY_REGISTRATION))
+        .map(BytesCapsule::getData)
+        .map(ByteArray::toLong)
+        .orElse(0L);
+  }
+
+  public void saveAllowPqPublicKeyRegistration(long value) {
+    put(ALLOW_PQ_PUBLIC_KEY_REGISTRATION, new BytesCapsule(ByteArray.fromLong(value)));
+  }
+
+  public boolean supportPqPublicKeyRegistration() {
+    BytesCapsule version = getUnchecked(VERSION_NUMBER);
+    return version != null && ByteArray.toInt(version.getData())
+        >= ForkBlockVersionEnum.VERSION_4_8_3_PQ2.getValue()
+        && getAllowPqPublicKeyRegistration() == 1L;
+  }
+
+  public long getPqPublicKeyRegistrationFee() {
+    return Optional.ofNullable(getUnchecked(PQ_PUBLIC_KEY_REGISTRATION_FEE))
+        .map(BytesCapsule::getData)
+        .map(ByteArray::toLong)
+        .orElse(1_000_000L);
+  }
+
+  public void savePqPublicKeyRegistrationFee(long value) {
+    put(PQ_PUBLIC_KEY_REGISTRATION_FEE, new BytesCapsule(ByteArray.fromLong(value)));
   }
 
   public long getAllowFnDsa512() {

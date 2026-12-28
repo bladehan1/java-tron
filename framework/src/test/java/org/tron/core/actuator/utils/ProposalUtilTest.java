@@ -26,6 +26,7 @@ import org.tron.core.config.Parameter;
 import org.tron.core.config.Parameter.ForkBlockVersionEnum;
 import org.tron.core.config.args.Args;
 import org.tron.core.consensus.ProposalService;
+import org.tron.core.db2.ISession;
 import org.tron.core.exception.ContractValidateException;
 import org.tron.core.store.DynamicPropertiesStore;
 import org.tron.core.utils.ProposalUtil;
@@ -1043,12 +1044,58 @@ public class ProposalUtilTest extends BaseTest {
   public void blockVersionCheck() {
     Assert.assertEquals(39, ForkBlockVersionEnum.VERSION_4_8_2_4.getValue());
     Assert.assertEquals(40, ForkBlockVersionEnum.VERSION_4_8_3.getValue());
-    Assert.assertEquals(41, Parameter.ChainConstant.BLOCK_VERSION);
+    Assert.assertEquals(41, ForkBlockVersionEnum.VERSION_4_8_3_PQ1.getValue());
+    Assert.assertEquals(42, Parameter.ChainConstant.BLOCK_VERSION);
     Assert.assertEquals(Parameter.ChainConstant.BLOCK_VERSION,
-        ForkBlockVersionEnum.VERSION_4_8_3_PQ1.getValue());
+        ForkBlockVersionEnum.VERSION_4_8_3_PQ2.getValue());
     Assert.assertEquals(80, ForkBlockVersionEnum.VERSION_4_8_3_PQ1.getHardForkRate());
     Assert.assertEquals(1000L, ProposalType.ALLOW_FN_DSA_512.getCode());
     Assert.assertEquals(1001L, ProposalType.ALLOW_ML_DSA_44.getCode());
+  }
+
+  @Test
+  public void validatesPqRegistrationActivation() throws Exception {
+    long key = ProposalType.ALLOW_PQ_PUBLIC_KEY_REGISTRATION.getCode();
+    assertEquals(1002L, key);
+    forkUtils.init(dbManager.getChainBaseManager());
+    try (ISession ignored = dbManager.getRevokingStore().buildSession(true)) {
+      dynamicPropertiesStore.saveLatestBlockHeaderTimestamp(1623529947843L);
+      dynamicPropertiesStore.statsByVersion(42, new byte[]{0});
+      assertThrows(ContractValidateException.class,
+          () -> ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, 1L));
+      dynamicPropertiesStore.statsByVersion(42, new byte[]{1});
+      dynamicPropertiesStore.saveLatestVersion(42);
+      for (long value : new long[]{-1L, 0L, 2L}) {
+        assertThrows(ContractValidateException.class,
+            () -> ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, value));
+      }
+      ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, 1L);
+      Assert.assertFalse(dynamicPropertiesStore.supportPqPublicKeyRegistration());
+      dynamicPropertiesStore.saveAllowPqPublicKeyRegistration(1L);
+      assertThrows(ContractValidateException.class,
+          () -> ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, 1L));
+    }
+  }
+
+  @Test
+  public void validatesPqRegistrationFeeAgainstForkAndBounds() throws Exception {
+    long key = ProposalType.PQ_PUBLIC_KEY_REGISTRATION_FEE.getCode();
+    try (ISession ignored = dbManager.getRevokingStore().buildSession(true)) {
+      assertEquals(1003L, key);
+      dynamicPropertiesStore.saveLatestVersion(41);
+      assertThrows(ContractValidateException.class,
+          () -> ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, 1L));
+      dynamicPropertiesStore.saveLatestVersion(42);
+      assertThrows(ContractValidateException.class,
+          () -> ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, 1L));
+      dynamicPropertiesStore.saveAllowPqPublicKeyRegistration(1L);
+      assertThrows(ContractValidateException.class,
+          () -> ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, 0L));
+      assertThrows(ContractValidateException.class,
+          () -> ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, 100_000_001L));
+      ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, 1L);
+      ProposalUtil.validator(dynamicPropertiesStore, forkUtils, key, 100_000_000L);
+    }
   }
 
   @Test

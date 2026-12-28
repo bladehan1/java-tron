@@ -17,6 +17,8 @@ public interface Repository {
 
   DynamicPropertiesStore getDynamicPropertiesStore();
 
+  Protocol.PqPublicKeyRecord getRegisteredPqKey(byte[] address);
+
   DelegationStore getDelegationStore();
 
   AccountCapsule createAccount(byte[] address, Protocol.AccountType type);
